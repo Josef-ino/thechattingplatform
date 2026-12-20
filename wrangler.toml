@@ -1,0 +1,13 @@
+name = "cloudflare-chat"
+main = "src/index.js"
+compatibility_date = "2026-12-20"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cloudflare-chat-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+[vars]
+EMAILJS_SERVICE_ID = ""
+EMAILJS_TEMPLATE_ID = ""
+EMAILJS_USER_ID = ""
