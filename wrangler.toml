@@ -1,11 +1,11 @@
-name = "cloudflare-chat"
+name = "thechattingplatform"
 main = "src/index.js"
 compatibility_date = "2026-12-20"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "cloudflare-chat-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_name = "chat-db"
+database_id = "38dccd30-fdff-4417-8384-30c146b265a0"
 
 [vars]
 EMAILJS_SERVICE_ID = ""
