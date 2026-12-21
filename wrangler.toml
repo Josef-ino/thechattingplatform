@@ -8,6 +8,6 @@ database_name = "chat-db"
 database_id = "38dccd30-fdff-4417-8384-30c146b265a0"
 
 [vars]
-EMAILJS_SERVICE_ID = ""
-EMAILJS_TEMPLATE_ID = ""
-EMAILJS_USER_ID = ""
+EMAILJS_SERVICE_ID = "chat_sseerrvviiccee63821"
+EMAILJS_TEMPLATE_ID = "template_57ucuqq"
+EMAILJS_USER_ID = "o1EMgg8G3ffAloJPI"
