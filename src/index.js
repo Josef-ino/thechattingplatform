@@ -7,6 +7,12 @@ export default {
     }
 
     try {
+      if (url.pathname === "/" && request.method === "GET") {
+        return new Response(renderHtml(), {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+
       if (url.pathname === "/api/register" && request.method === "POST") {
         return withCors(await handleRegister(request, env));
       }
@@ -19,29 +25,41 @@ export default {
       if (url.pathname === "/api/sync" && request.method === "POST") {
         return withCors(await handleSync(request, env));
       }
-      if (url.pathname === "/api/rooms" && request.method === "POST") {
-        return withCors(await handleCreateRoom(request, env));
+      if (url.pathname === "/api/friends/request" && request.method === "POST") {
+        return withCors(await handleFriendRequest(request, env));
+      }
+      if (url.pathname === "/api/friends/respond" && request.method === "POST") {
+        return withCors(await handleFriendRespond(request, env));
+      }
+      if (url.pathname === "/api/direct/open" && request.method === "POST") {
+        return withCors(await handleOpenDirect(request, env));
+      }
+      if (url.pathname === "/api/groups/create" && request.method === "POST") {
+        return withCors(await handleCreateGroup(request, env));
+      }
+      if (url.pathname === "/api/groups/invite" && request.method === "POST") {
+        return withCors(await handleInviteToGroup(request, env));
+      }
+      if (url.pathname === "/api/groups/delete" && request.method === "POST") {
+        return withCors(await handleDeleteGroup(request, env));
       }
       if (url.pathname === "/api/messages" && request.method === "POST") {
         return withCors(await handleSendMessage(request, env));
       }
-
-      if (url.pathname === "/" && request.method === "GET") {
-        return new Response(renderHtml(), {
-          headers: {
-            "content-type": "text/html; charset=utf-8",
-          },
-        });
+      if (url.pathname === "/api/profile" && request.method === "POST") {
+        return withCors(await handleUpdateProfile(request, env));
+      }
+      if (url.pathname === "/api/account/delete/request" && request.method === "POST") {
+        return withCors(await handleDeleteAccountRequest(request, env));
+      }
+      if (url.pathname === "/api/account/delete/confirm" && request.method === "POST") {
+        return withCors(await handleDeleteAccountConfirm(request, env));
+      }
+      if (url.pathname === "/api/calls/signal" && request.method === "POST") {
+        return withCors(await handleCallSignal(request, env));
       }
 
-      return withCors(
-        json(
-          {
-            error: "Not Found",
-          },
-          404
-        )
-      );
+      return withCors(json({ error: "Not Found" }, 404));
     } catch (error) {
       return withCors(
         json(
@@ -80,6 +98,35 @@ async function readJson(request) {
   return request.json();
 }
 
+function nowMs() {
+  return Date.now();
+}
+
+function tokenSecret(env) {
+  return env.AUTH_SECRET || "dev-secret-change-me";
+}
+
+async function requireAuth(body, env) {
+  const username = normalizeUsername(body.username);
+  const token = typeof body.token === "string" ? body.token : "";
+  if (!username || !token) {
+    throw new Error("Chybí přihlášení.");
+  }
+  const valid = await verifyToken(token, username, tokenSecret(env));
+  if (!valid) {
+    throw new Error("Neplatný token.");
+  }
+  const user = await env.DB.prepare(
+    "SELECT username, user_code, email, verified, avatar_url FROM users WHERE username = ?"
+  )
+    .bind(username)
+    .first();
+  if (!user || Number(user.verified) !== 1) {
+    throw new Error("Uživatel není ověřen.");
+  }
+  return user;
+}
+
 async function handleRegister(request, env) {
   const body = await readJson(request);
   const username = normalizeUsername(body.username);
@@ -96,19 +143,29 @@ async function handleRegister(request, env) {
   const salt = randomHex(16);
   const passwordHash = await hashPassword(password, salt);
   const verifyCode = generateVerifyCode();
-  const now = Date.now();
+  const createdAt = nowMs();
 
-  try {
-    await env.DB.prepare(
-      "INSERT INTO users (username, email, password_hash, verify_code, verified, last_seen) VALUES (?, ?, ?, ?, 0, ?)"
-    )
-      .bind(username, email, `${salt}:${passwordHash}`, verifyCode, now)
-      .run();
-  } catch (error) {
+  let inserted = false;
+  for (let i = 0; i < 10; i += 1) {
+    const userCode = generateUserCode();
+    try {
+      await env.DB.prepare(
+        "INSERT INTO users (user_code, username, email, password_hash, verify_code, delete_code, verified, last_seen, avatar_url) VALUES (?, ?, ?, ?, ?, NULL, 0, ?, NULL)"
+      )
+        .bind(userCode, username, email, `${salt}:${passwordHash}`, verifyCode, createdAt)
+        .run();
+      inserted = true;
+      break;
+    } catch {
+      continue;
+    }
+  }
+
+  if (!inserted) {
     return json({ error: "Uživatel nebo email už existuje." }, 409);
   }
 
-  const emailResult = await sendVerifyCodeEmail(env, {
+  const emailResult = await sendCodeEmail(env, {
     username,
     email,
     code: verifyCode,
@@ -119,7 +176,7 @@ async function handleRegister(request, env) {
     return json({ error: emailResult.error }, 502);
   }
 
-  return json({ ok: true, message: "Uživatel vytvořen. Ověřovací kód byl odeslán e-mailem." });
+  return json({ ok: true, message: "Účet vytvořen. Ověřovací kód byl odeslán e-mailem." });
 }
 
 async function handleVerify(request, env) {
@@ -138,16 +195,16 @@ async function handleVerify(request, env) {
     return json({ error: "Uživatel neexistuje." }, 404);
   }
   if (Number(user.verified) === 1) {
-    return json({ ok: true, message: "Uživatel je již ověřen." });
+    return json({ ok: true, message: "Účet je již ověřen." });
   }
-  if (user.verify_code !== code) {
+  if (String(user.verify_code || "") !== code) {
     return json({ error: "Nesprávný ověřovací kód." }, 401);
   }
 
   await env.DB.prepare("UPDATE users SET verified = 1, verify_code = NULL WHERE username = ?")
     .bind(username)
     .run();
-  return json({ ok: true, message: "Účet byl úspěšně ověřen." });
+  return json({ ok: true, message: "Účet byl ověřen." });
 }
 
 async function handleLogin(request, env) {
@@ -156,11 +213,11 @@ async function handleLogin(request, env) {
   const password = typeof body.password === "string" ? body.password : "";
 
   if (!username || !password) {
-    return json({ error: "Chybí username nebo password." }, 400);
+    return json({ error: "Chybí username nebo heslo." }, 400);
   }
 
   const user = await env.DB.prepare(
-    "SELECT username, password_hash, verified FROM users WHERE username = ?"
+    "SELECT username, user_code, password_hash, verified, avatar_url FROM users WHERE username = ?"
   )
     .bind(username)
     .first();
@@ -176,112 +233,713 @@ async function handleLogin(request, env) {
   if (!salt || !storedHash) {
     return json({ error: "Poškozené heslo účtu." }, 500);
   }
-
   const candidateHash = await hashPassword(password, salt);
   if (candidateHash !== storedHash) {
     return json({ error: "Nesprávné přihlašovací údaje." }, 401);
   }
 
-  const token = await createToken(username, env.AUTH_SECRET || "dev-secret-change-me");
   await env.DB.prepare("UPDATE users SET last_seen = ? WHERE username = ?")
-    .bind(Date.now(), username)
+    .bind(nowMs(), username)
     .run();
+  const token = await createToken(username, tokenSecret(env));
 
-  return json({ username, token });
+  return json({
+    username: user.username,
+    userCode: user.user_code,
+    avatarUrl: user.avatar_url || "",
+    token,
+  });
 }
 
 async function handleSync(request, env) {
   const body = await readJson(request);
-  const username = normalizeUsername(body.username);
-  const roomId = Number(body.roomId);
-
-  if (!username || !Number.isInteger(roomId)) {
-    return json({ error: "Chybí username nebo roomId." }, 400);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
   }
 
-  const now = Date.now();
+  const activeChatId = Number(body.activeChatId || 0);
+  const sinceSignalId = Number(body.sinceSignalId || 0);
+  const now = nowMs();
+
   await env.DB.prepare("UPDATE users SET last_seen = ? WHERE username = ?")
-    .bind(now, username)
+    .bind(now, user.username)
     .run();
 
-  const [roomsResult, onlineResult, messagesResult] = await Promise.all([
-    env.DB.prepare("SELECT id, name, created_by FROM rooms ORDER BY name ASC").all(),
+  const [friendsRs, pendingRs, chatsRs] = await Promise.all([
     env.DB.prepare(
-      "SELECT username, last_seen FROM users WHERE verified = 1 AND last_seen > ? ORDER BY username ASC"
+      `
+      SELECT
+        CASE WHEN f.user_a = ? THEN f.user_b ELSE f.user_a END AS friend_username,
+        u.user_code AS friend_code,
+        u.avatar_url AS friend_avatar,
+        u.last_seen AS last_seen
+      FROM friendships f
+      JOIN users u ON u.username = CASE WHEN f.user_a = ? THEN f.user_b ELSE f.user_a END
+      WHERE (f.user_a = ? OR f.user_b = ?) AND f.status = 'accepted'
+      ORDER BY friend_username ASC
+      `
     )
-      .bind(now - 10000)
+      .bind(user.username, user.username, user.username, user.username)
       .all(),
     env.DB.prepare(
-      "SELECT id, room_id, username, content, created_at FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT 50"
+      `
+      SELECT
+        f.requested_by,
+        CASE WHEN f.user_a = ? THEN f.user_b ELSE f.user_a END AS other_user,
+        u.user_code AS other_code
+      FROM friendships f
+      JOIN users u ON u.username = CASE WHEN f.user_a = ? THEN f.user_b ELSE f.user_a END
+      WHERE (f.user_a = ? OR f.user_b = ?) AND f.status = 'pending'
+      ORDER BY f.updated_at DESC
+      `
     )
-      .bind(roomId)
+      .bind(user.username, user.username, user.username, user.username)
+      .all(),
+    env.DB.prepare(
+      `
+      SELECT c.id, c.type, c.name, c.created_by, c.created_at
+      FROM chats c
+      JOIN chat_members cm ON cm.chat_id = c.id
+      WHERE cm.username = ?
+      ORDER BY c.created_at DESC
+      `
+    )
+      .bind(user.username)
       .all(),
   ]);
 
-  const messages = (messagesResult.results || []).reverse();
+  const friends = (friendsRs.results || []).map((f) => ({
+    username: f.friend_username,
+    userCode: f.friend_code,
+    avatarUrl: f.friend_avatar || "",
+    online: Number(f.last_seen || 0) > now - 10000,
+  }));
+
+  const pendingIncoming = [];
+  const pendingOutgoing = [];
+  for (const p of pendingRs.results || []) {
+    const item = { username: p.other_user, userCode: p.other_code };
+    if (p.requested_by === user.username) {
+      pendingOutgoing.push(item);
+    } else {
+      pendingIncoming.push(item);
+    }
+  }
+
+  const chats = [];
+  for (const raw of chatsRs.results || []) {
+    if (raw.type === "direct") {
+      const peer = await env.DB.prepare(
+        `
+        SELECT u.username, u.user_code, u.avatar_url, u.last_seen
+        FROM chat_members cm
+        JOIN users u ON u.username = cm.username
+        WHERE cm.chat_id = ? AND cm.username <> ?
+        LIMIT 1
+        `
+      )
+        .bind(raw.id, user.username)
+        .first();
+      chats.push({
+        id: raw.id,
+        type: "direct",
+        title: peer ? peer.username : "Soukromý chat",
+        peer: peer
+          ? {
+              username: peer.username,
+              userCode: peer.user_code,
+              avatarUrl: peer.avatar_url || "",
+              online: Number(peer.last_seen || 0) > now - 10000,
+            }
+          : null,
+        isOwner: false,
+      });
+    } else {
+      chats.push({
+        id: raw.id,
+        type: "group",
+        title: raw.name || "Skupina",
+        createdBy: raw.created_by,
+        isOwner: raw.created_by === user.username,
+      });
+    }
+  }
+
+  let messages = [];
+  let activeChat = null;
+  if (Number.isInteger(activeChatId) && activeChatId > 0) {
+    const member = await env.DB.prepare(
+      "SELECT 1 FROM chat_members WHERE chat_id = ? AND username = ? LIMIT 1"
+    )
+      .bind(activeChatId, user.username)
+      .first();
+    if (member) {
+      const [msgRs, chatRs, membersRs] = await Promise.all([
+        env.DB.prepare(
+          "SELECT id, chat_id, username, content, created_at FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT 50"
+        )
+          .bind(activeChatId)
+          .all(),
+        env.DB.prepare("SELECT id, type, name, created_by FROM chats WHERE id = ?")
+          .bind(activeChatId)
+          .first(),
+        env.DB.prepare(
+          `
+          SELECT u.username, u.user_code, u.avatar_url, u.last_seen
+          FROM chat_members cm
+          JOIN users u ON u.username = cm.username
+          WHERE cm.chat_id = ?
+          ORDER BY u.username ASC
+          `
+        )
+          .bind(activeChatId)
+          .all(),
+      ]);
+      messages = (msgRs.results || []).reverse();
+      activeChat = {
+        id: chatRs.id,
+        type: chatRs.type,
+        title:
+          chatRs.type === "group"
+            ? chatRs.name || "Skupina"
+            : (membersRs.results || []).find((m) => m.username !== user.username)?.username ||
+              "Soukromý chat",
+        isOwner: chatRs.created_by === user.username,
+        members: (membersRs.results || []).map((m) => ({
+          username: m.username,
+          userCode: m.user_code,
+          avatarUrl: m.avatar_url || "",
+          online: Number(m.last_seen || 0) > now - 10000,
+        })),
+      };
+    }
+  }
+
+  const signalsRs = await env.DB.prepare(
+    `
+    SELECT id, chat_id, from_user, to_user, type, payload, created_at
+    FROM call_signals
+    WHERE id > ?
+      AND from_user <> ?
+      AND (to_user IS NULL OR to_user = ?)
+      AND chat_id IN (SELECT chat_id FROM chat_members WHERE username = ?)
+    ORDER BY id ASC
+    LIMIT 200
+    `
+  )
+    .bind(sinceSignalId, user.username, user.username, user.username)
+    .all();
+
+  const signals = (signalsRs.results || []).map((s) => ({
+    id: s.id,
+    chatId: s.chat_id,
+    fromUser: s.from_user,
+    toUser: s.to_user,
+    type: s.type,
+    payload: safeJsonParse(s.payload),
+    createdAt: s.created_at,
+  }));
+
+  if (signals.length > 0) {
+    const ids = signals.map((s) => s.id);
+    const placeholders = ids.map(() => "?").join(",");
+    await env.DB.prepare(`UPDATE call_signals SET consumed = 1 WHERE id IN (${placeholders})`)
+      .bind(...ids)
+      .run();
+  }
+
+  const lastSignalId = signals.length ? signals[signals.length - 1].id : sinceSignalId;
   return json({
-    rooms: roomsResult.results || [],
-    onlineUsers: onlineResult.results || [],
+    me: {
+      username: user.username,
+      userCode: user.user_code,
+      avatarUrl: user.avatar_url || "",
+    },
+    friends,
+    pendingIncoming,
+    pendingOutgoing,
+    chats,
+    activeChat,
     messages,
+    signals,
+    lastSignalId,
     serverTime: now,
   });
 }
 
-async function handleCreateRoom(request, env) {
+async function handleFriendRequest(request, env) {
   const body = await readJson(request);
-  const name = typeof body.name === "string" ? body.name.trim() : "";
-  const username = normalizeUsername(body.username);
-  const token = typeof body.token === "string" ? body.token : "";
-
-  if (!/^[\p{L}\p{N}_\- ]{1,40}$/u.test(name)) {
-    return json({ error: "Název skupiny musí mít 1-40 znaků." }, 400);
-  }
-  if (!(await verifyToken(token, username, env.AUTH_SECRET || "dev-secret-change-me"))) {
-    return json({ error: "Neplatný token." }, 401);
-  }
-
+  let user;
   try {
-    const result = await env.DB.prepare("INSERT INTO rooms (name, created_by) VALUES (?, ?)")
-      .bind(name, username)
-      .run();
-    return json({ ok: true, roomId: result.meta.last_row_id });
-  } catch {
-    return json({ error: "Skupina s tímto názvem již existuje." }, 409);
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
   }
+
+  const targetCode = normalizeUserCode(body.targetCode);
+  if (!targetCode) {
+    return json({ error: "Neplatný kód uživatele." }, 400);
+  }
+
+  const target = await env.DB.prepare(
+    "SELECT username, user_code, verified FROM users WHERE user_code = ?"
+  )
+    .bind(targetCode)
+    .first();
+  if (!target || Number(target.verified) !== 1) {
+    return json({ error: "Uživatel s tímto kódem neexistuje." }, 404);
+  }
+  if (target.username === user.username) {
+    return json({ error: "Nemůžeš přidat sebe." }, 400);
+  }
+
+  const pair = sortedPair(user.username, target.username);
+  const existing = await env.DB.prepare(
+    "SELECT status, requested_by FROM friendships WHERE user_a = ? AND user_b = ?"
+  )
+    .bind(pair.a, pair.b)
+    .first();
+
+  if (existing && existing.status === "accepted") {
+    return json({ error: "Už jste přátelé." }, 409);
+  }
+  if (existing && existing.status === "pending" && existing.requested_by === user.username) {
+    return json({ error: "Žádost už byla odeslána." }, 409);
+  }
+
+  const ts = nowMs();
+  if (!existing) {
+    await env.DB.prepare(
+      "INSERT INTO friendships (user_a, user_b, requested_by, status, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?)"
+    )
+      .bind(pair.a, pair.b, user.username, ts, ts)
+      .run();
+  } else {
+    await env.DB.prepare(
+      "UPDATE friendships SET requested_by = ?, status = 'pending', updated_at = ? WHERE user_a = ? AND user_b = ?"
+    )
+      .bind(user.username, ts, pair.a, pair.b)
+      .run();
+  }
+
+  return json({ ok: true, message: "Žádost o přátelství odeslána." });
 }
 
-async function handleSendMessage(request, env) {
+async function handleFriendRespond(request, env) {
   const body = await readJson(request);
-  const roomId = Number(body.roomId);
-  const username = normalizeUsername(body.username);
-  const token = typeof body.token === "string" ? body.token : "";
-  const content = typeof body.content === "string" ? body.content.trim() : "";
-
-  if (!Number.isInteger(roomId) || !username || !content) {
-    return json({ error: "Chybí roomId, username nebo obsah zprávy." }, 400);
-  }
-  if (content.length > 2000) {
-    return json({ error: "Zpráva je příliš dlouhá (max 2000 znaků)." }, 400);
-  }
-  if (!(await verifyToken(token, username, env.AUTH_SECRET || "dev-secret-change-me"))) {
-    return json({ error: "Neplatný token." }, 401);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
   }
 
-  const room = await env.DB.prepare("SELECT id FROM rooms WHERE id = ?").bind(roomId).first();
-  if (!room) {
-    return json({ error: "Skupina neexistuje." }, 404);
+  const requester = normalizeUsername(body.requesterUsername);
+  const action = body.action === "accept" ? "accept" : body.action === "reject" ? "reject" : "";
+  if (!requester || !action) {
+    return json({ error: "Neplatná odpověď na žádost." }, 400);
   }
 
-  await env.DB.prepare(
-    "INSERT INTO messages (room_id, username, content, created_at) VALUES (?, ?, ?, datetime('now'))"
+  const pair = sortedPair(user.username, requester);
+  const existing = await env.DB.prepare(
+    "SELECT status, requested_by FROM friendships WHERE user_a = ? AND user_b = ?"
   )
-    .bind(roomId, username, content)
+    .bind(pair.a, pair.b)
+    .first();
+
+  if (!existing || existing.status !== "pending" || existing.requested_by !== requester) {
+    return json({ error: "Žádost už neexistuje." }, 404);
+  }
+
+  await env.DB.prepare("UPDATE friendships SET status = ?, updated_at = ? WHERE user_a = ? AND user_b = ?")
+    .bind(action === "accept" ? "accepted" : "rejected", nowMs(), pair.a, pair.b)
     .run();
 
   return json({ ok: true });
 }
 
-async function sendVerifyCodeEmail(env, { username, email, code }) {
+async function handleOpenDirect(request, env) {
+  const body = await readJson(request);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
+  }
+
+  const friendCode = normalizeUserCode(body.friendCode);
+  if (!friendCode) {
+    return json({ error: "Neplatný kód přítele." }, 400);
+  }
+  const friend = await env.DB.prepare("SELECT username, verified FROM users WHERE user_code = ?")
+    .bind(friendCode)
+    .first();
+  if (!friend || Number(friend.verified) !== 1) {
+    return json({ error: "Přítel neexistuje." }, 404);
+  }
+  if (friend.username === user.username) {
+    return json({ error: "Nemůžeš otevřít chat sám se sebou." }, 400);
+  }
+  if (!(await areFriends(env, user.username, friend.username))) {
+    return json({ error: "Nejste přátelé." }, 403);
+  }
+
+  const chatId = await getOrCreateDirectChat(env, user.username, friend.username);
+  return json({ ok: true, chatId });
+}
+
+async function handleCreateGroup(request, env) {
+  const body = await readJson(request);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
+  }
+
+  const name = typeof body.name === "string" ? body.name.trim() : "";
+  const inviteCodes = Array.isArray(body.inviteCodes) ? body.inviteCodes : [];
+
+  if (!/^[\p{L}\p{N}_\- ]{2,40}$/u.test(name)) {
+    return json({ error: "Název skupiny musí mít 2-40 znaků." }, 400);
+  }
+
+  const ts = nowMs();
+  const created = await env.DB.prepare(
+    "INSERT INTO chats (type, name, created_by, direct_key, created_at) VALUES ('group', ?, ?, NULL, ?)"
+  )
+    .bind(name, user.username, ts)
+    .run();
+  const chatId = Number(created.meta.last_row_id);
+
+  await env.DB.prepare(
+    "INSERT INTO chat_members (chat_id, username, role, joined_at) VALUES (?, ?, 'owner', ?)"
+  )
+    .bind(chatId, user.username, ts)
+    .run();
+
+  for (const rawCode of inviteCodes) {
+    const code = normalizeUserCode(rawCode);
+    if (!code) continue;
+    const target = await env.DB.prepare("SELECT username FROM users WHERE user_code = ?")
+      .bind(code)
+      .first();
+    if (!target || target.username === user.username) continue;
+    if (!(await areFriends(env, user.username, target.username))) continue;
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO chat_members (chat_id, username, role, joined_at) VALUES (?, ?, 'member', ?)"
+    )
+      .bind(chatId, target.username, ts)
+      .run();
+  }
+
+  return json({ ok: true, chatId });
+}
+
+async function handleInviteToGroup(request, env) {
+  const body = await readJson(request);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
+  }
+
+  const chatId = Number(body.chatId);
+  const targetCode = normalizeUserCode(body.targetCode);
+  if (!Number.isInteger(chatId) || chatId <= 0 || !targetCode) {
+    return json({ error: "Neplatná data pozvánky." }, 400);
+  }
+
+  const chat = await env.DB.prepare("SELECT id, type FROM chats WHERE id = ?").bind(chatId).first();
+  if (!chat || chat.type !== "group") {
+    return json({ error: "Skupina neexistuje." }, 404);
+  }
+
+  const meMember = await env.DB.prepare(
+    "SELECT 1 FROM chat_members WHERE chat_id = ? AND username = ? LIMIT 1"
+  )
+    .bind(chatId, user.username)
+    .first();
+  if (!meMember) {
+    return json({ error: "Nejsi členem této skupiny." }, 403);
+  }
+
+  const target = await env.DB.prepare("SELECT username FROM users WHERE user_code = ?")
+    .bind(targetCode)
+    .first();
+  if (!target) {
+    return json({ error: "Uživatel neexistuje." }, 404);
+  }
+  if (!(await areFriends(env, user.username, target.username))) {
+    return json({ error: "Do skupiny můžeš zvát jen přátele." }, 403);
+  }
+
+  await env.DB.prepare(
+    "INSERT OR IGNORE INTO chat_members (chat_id, username, role, joined_at) VALUES (?, ?, 'member', ?)"
+  )
+    .bind(chatId, target.username, nowMs())
+    .run();
+
+  return json({ ok: true });
+}
+
+async function handleDeleteGroup(request, env) {
+  const body = await readJson(request);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
+  }
+
+  const chatId = Number(body.chatId);
+  if (!Number.isInteger(chatId) || chatId <= 0) {
+    return json({ error: "Neplatné chatId." }, 400);
+  }
+
+  const chat = await env.DB.prepare("SELECT id, type, created_by FROM chats WHERE id = ?")
+    .bind(chatId)
+    .first();
+  if (!chat || chat.type !== "group") {
+    return json({ error: "Skupina neexistuje." }, 404);
+  }
+  if (chat.created_by !== user.username) {
+    return json({ error: "Skupinu může smazat jen autor." }, 403);
+  }
+
+  await env.DB.prepare("DELETE FROM chats WHERE id = ?").bind(chatId).run();
+  return json({ ok: true });
+}
+
+async function handleSendMessage(request, env) {
+  const body = await readJson(request);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
+  }
+
+  const chatId = Number(body.chatId);
+  const content = typeof body.content === "string" ? body.content.trim() : "";
+  if (!Number.isInteger(chatId) || chatId <= 0 || !content) {
+    return json({ error: "Chybí chatId nebo obsah zprávy." }, 400);
+  }
+  if (content.length > 2000) {
+    return json({ error: "Zpráva je příliš dlouhá (max 2000 znaků)." }, 400);
+  }
+
+  const member = await env.DB.prepare(
+    "SELECT 1 FROM chat_members WHERE chat_id = ? AND username = ? LIMIT 1"
+  )
+    .bind(chatId, user.username)
+    .first();
+  if (!member) {
+    return json({ error: "Nemáš přístup do chatu." }, 403);
+  }
+
+  await env.DB.prepare(
+    "INSERT INTO messages (chat_id, username, content, created_at) VALUES (?, ?, ?, ?)"
+  )
+    .bind(chatId, user.username, content, nowMs())
+    .run();
+  return json({ ok: true });
+}
+
+async function handleUpdateProfile(request, env) {
+  const body = await readJson(request);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
+  }
+
+  const avatarUrlRaw = typeof body.avatarUrl === "string" ? body.avatarUrl.trim() : "";
+  if (avatarUrlRaw.length > 1000) {
+    return json({ error: "Avatar URL je příliš dlouhá." }, 400);
+  }
+  if (
+    avatarUrlRaw &&
+    !avatarUrlRaw.startsWith("http://") &&
+    !avatarUrlRaw.startsWith("https://") &&
+    !avatarUrlRaw.startsWith("data:image/")
+  ) {
+    return json({ error: "Avatar musí být http(s) URL nebo data:image." }, 400);
+  }
+
+  await env.DB.prepare("UPDATE users SET avatar_url = ? WHERE username = ?")
+    .bind(avatarUrlRaw || null, user.username)
+    .run();
+  return json({ ok: true, avatarUrl: avatarUrlRaw });
+}
+
+async function handleDeleteAccountRequest(request, env) {
+  const body = await readJson(request);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
+  }
+
+  const code = generateVerifyCode();
+  await env.DB.prepare("UPDATE users SET delete_code = ? WHERE username = ?")
+    .bind(code, user.username)
+    .run();
+
+  const emailResult = await sendCodeEmail(env, {
+    username: user.username,
+    email: user.email,
+    code,
+  });
+  if (!emailResult.ok) {
+    return json({ error: emailResult.error }, 502);
+  }
+  return json({ ok: true, message: "Potvrzovací kód pro smazání účtu byl odeslán e-mailem." });
+}
+
+async function handleDeleteAccountConfirm(request, env) {
+  const body = await readJson(request);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
+  }
+
+  const code = typeof body.code === "string" ? body.code.trim() : "";
+  if (!/^\d{6}$/.test(code)) {
+    return json({ error: "Neplatný kód." }, 400);
+  }
+
+  const row = await env.DB.prepare("SELECT delete_code FROM users WHERE username = ?")
+    .bind(user.username)
+    .first();
+  if (!row || String(row.delete_code || "") !== code) {
+    return json({ error: "Nesprávný potvrzovací kód." }, 401);
+  }
+
+  await env.DB.prepare("DELETE FROM messages WHERE username = ?").bind(user.username).run();
+  await env.DB.prepare("DELETE FROM users WHERE username = ?").bind(user.username).run();
+
+  return json({ ok: true, message: "Účet byl smazán." });
+}
+
+async function handleCallSignal(request, env) {
+  const body = await readJson(request);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
+  }
+
+  const chatId = Number(body.chatId);
+  const type = typeof body.type === "string" ? body.type.trim() : "";
+  const payload = body.payload && typeof body.payload === "object" ? body.payload : {};
+  const toUsername = body.toUsername ? normalizeUsername(body.toUsername) : null;
+
+  const allowedTypes = new Set([
+    "call-invite",
+    "webrtc-offer",
+    "webrtc-answer",
+    "webrtc-ice",
+    "call-end",
+  ]);
+  if (!Number.isInteger(chatId) || chatId <= 0 || !allowedTypes.has(type)) {
+    return json({ error: "Neplatný call signal." }, 400);
+  }
+
+  const member = await env.DB.prepare(
+    "SELECT 1 FROM chat_members WHERE chat_id = ? AND username = ? LIMIT 1"
+  )
+    .bind(chatId, user.username)
+    .first();
+  if (!member) {
+    return json({ error: "Nemáš přístup do chatu." }, 403);
+  }
+
+  if (toUsername) {
+    const targetMember = await env.DB.prepare(
+      "SELECT 1 FROM chat_members WHERE chat_id = ? AND username = ? LIMIT 1"
+    )
+      .bind(chatId, toUsername)
+      .first();
+    if (!targetMember) {
+      return json({ error: "Cílový uživatel není členem chatu." }, 400);
+    }
+  }
+
+  await env.DB.prepare(
+    "INSERT INTO call_signals (chat_id, from_user, to_user, type, payload, consumed, created_at) VALUES (?, ?, ?, ?, ?, 0, ?)"
+  )
+    .bind(chatId, user.username, toUsername, type, JSON.stringify(payload), nowMs())
+    .run();
+
+  return json({ ok: true });
+}
+
+async function areFriends(env, user1, user2) {
+  const pair = sortedPair(user1, user2);
+  const row = await env.DB.prepare(
+    "SELECT 1 FROM friendships WHERE user_a = ? AND user_b = ? AND status = 'accepted' LIMIT 1"
+  )
+    .bind(pair.a, pair.b)
+    .first();
+  return !!row;
+}
+
+async function getOrCreateDirectChat(env, user1, user2) {
+  const key = directKey(user1, user2);
+  const existing = await env.DB.prepare("SELECT id FROM chats WHERE type = 'direct' AND direct_key = ?")
+    .bind(key)
+    .first();
+  if (existing) {
+    return Number(existing.id);
+  }
+
+  const ts = nowMs();
+  try {
+    const created = await env.DB.prepare(
+      "INSERT INTO chats (type, name, created_by, direct_key, created_at) VALUES ('direct', NULL, ?, ?, ?)"
+    )
+      .bind(user1, key, ts)
+      .run();
+    const chatId = Number(created.meta.last_row_id);
+    await env.DB.prepare(
+      "INSERT INTO chat_members (chat_id, username, role, joined_at) VALUES (?, ?, 'member', ?), (?, ?, 'member', ?)"
+    )
+      .bind(chatId, user1, ts, chatId, user2, ts)
+      .run();
+    return chatId;
+  } catch {
+    const raceWinner = await env.DB.prepare(
+      "SELECT id FROM chats WHERE type = 'direct' AND direct_key = ? LIMIT 1"
+    )
+      .bind(key)
+      .first();
+    if (!raceWinner) {
+      throw new Error("Nepodařilo se vytvořit soukromý chat.");
+    }
+    return Number(raceWinner.id);
+  }
+}
+
+function sortedPair(a, b) {
+  return a < b ? { a, b } : { a: b, b: a };
+}
+
+function directKey(a, b) {
+  const p = sortedPair(a, b);
+  return `${p.a}::${p.b}`;
+}
+
+async function sendCodeEmail(env, { username, email, code }) {
   const serviceId = env.EMAILJS_SERVICE_ID;
   const templateId = env.EMAILJS_TEMPLATE_ID;
   const userId = env.EMAILJS_USER_ID;
@@ -315,7 +973,7 @@ async function sendVerifyCodeEmail(env, { username, email, code }) {
 }
 
 async function createToken(username, secret) {
-  const issuedAt = Date.now();
+  const issuedAt = nowMs();
   const payload = `${username}.${issuedAt}`;
   const signature = await hmacHex(payload, secret);
   return `${payload}.${signature}`;
@@ -334,14 +992,11 @@ async function verifyToken(token, username, secret) {
   if (!Number.isFinite(issuedAt)) {
     return false;
   }
-
   const maxAgeMs = 1000 * 60 * 60 * 24 * 7;
-  if (Date.now() - issuedAt > maxAgeMs) {
+  if (nowMs() - issuedAt > maxAgeMs) {
     return false;
   }
-
-  const payload = `${tokenUsername}.${issuedAtRaw}`;
-  const expected = await hmacHex(payload, secret);
+  const expected = await hmacHex(`${tokenUsername}.${issuedAtRaw}`, secret);
   return expected === signature;
 }
 
@@ -385,9 +1040,29 @@ function normalizeEmail(value) {
   return trimmed;
 }
 
+function normalizeUserCode(value) {
+  if (typeof value !== "string") {
+    return "";
+  }
+  const clean = value.trim().toUpperCase();
+  if (!/^[A-Z0-9]{8}$/.test(clean)) {
+    return "";
+  }
+  return clean;
+}
+
 function generateVerifyCode() {
   const n = Math.floor(Math.random() * 1000000);
   return String(n).padStart(6, "0");
+}
+
+function generateUserCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let out = "";
+  for (let i = 0; i < 8; i += 1) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
 }
 
 function randomHex(bytes) {
@@ -400,24 +1075,35 @@ function bytesToHex(bytes) {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function safeJsonParse(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return {};
+  }
+}
+
 function renderHtml() {
   return `<!DOCTYPE html>
 <html lang="cs">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Cloudflare Chat</title>
+  <title>TheChattingPlatform</title>
   <style>
     :root {
-      --bg: #1e1f22;
-      --panel: #2b2d31;
-      --panel-2: #313338;
-      --text: #f2f3f5;
-      --muted: #b5bac1;
-      --accent: #5865f2;
-      --success: #3ba55c;
-      --danger: #ed4245;
-      --border: #202225;
+      --bg: #0f141b;
+      --panel: #202c33;
+      --panel-2: #2a3942;
+      --text: #e9edef;
+      --muted: #9fb3c1;
+      --accent: #00a884;
+      --accent-2: #128c7e;
+      --danger: #f15c6d;
+      --border: #2f3d45;
+      --chat-bg: #111b21;
+      --my-bubble: #005c4b;
+      --other-bubble: #202c33;
     }
     * { box-sizing: border-box; }
     body {
@@ -437,7 +1123,7 @@ function renderHtml() {
     }
     .auth-card {
       width: 100%;
-      max-width: 420px;
+      max-width: 430px;
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 12px;
@@ -458,14 +1144,11 @@ function renderHtml() {
       cursor: pointer;
     }
     .tab-btn.active { background: var(--accent); }
-    .form {
-      display: grid;
-      gap: 10px;
-    }
+    .form { display: grid; gap: 10px; }
     input, button {
       border-radius: 8px;
-      border: 1px solid #3f4248;
-      background: #1b1c20;
+      border: 1px solid #3f4b52;
+      background: #18242a;
       color: var(--text);
       padding: 10px;
       font-size: 14px;
@@ -476,109 +1159,128 @@ function renderHtml() {
       cursor: pointer;
       font-weight: 600;
     }
-    .status {
-      font-size: 13px;
-      color: var(--muted);
-      min-height: 18px;
-    }
+    .status { font-size: 13px; color: var(--muted); min-height: 18px; }
     .status.error { color: var(--danger); }
-    .status.success { color: var(--success); }
+    .status.success { color: var(--accent); }
+
     .layout {
       display: grid;
-      grid-template-columns: 280px 1fr;
+      grid-template-columns: 330px 1fr;
       height: 100vh;
     }
     .sidebar {
       background: var(--panel);
       border-right: 1px solid var(--border);
       display: grid;
-      grid-template-rows: auto auto 1fr auto;
+      grid-template-rows: auto auto auto 1fr auto;
       min-height: 0;
     }
-    .section {
-      padding: 12px;
-      border-bottom: 1px solid var(--border);
+    .section { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+    .profile {
+      display: grid;
+      grid-template-columns: 46px 1fr auto;
+      gap: 10px;
+      align-items: center;
     }
-    .section h3 {
-      margin: 0 0 10px;
+    .avatar {
+      width: 46px;
+      height: 46px;
+      border-radius: 50%;
+      background: #3a4b55;
+      object-fit: cover;
+    }
+    .muted { color: var(--muted); font-size: 12px; }
+    .small-btn {
+      background: #33434d;
+      font-size: 12px;
+      padding: 7px 8px;
+    }
+    .danger { background: var(--danger); }
+    .section-title {
       font-size: 12px;
       color: var(--muted);
       text-transform: uppercase;
       letter-spacing: 0.06em;
+      margin-bottom: 8px;
     }
-    .room-list, .online-list {
-      display: grid;
-      gap: 6px;
-      max-height: 40vh;
-      overflow: auto;
-    }
-    .room-item {
-      display: flex;
-      align-items: center;
-      gap: 8px;
+    .list { display: grid; gap: 6px; max-height: 160px; overflow: auto; }
+    .friend-item, .chat-item {
+      background: var(--panel-2);
+      border-radius: 8px;
+      border: 1px solid transparent;
       padding: 8px;
-      border-radius: 6px;
-      background: transparent;
+      font-size: 13px;
+    }
+    .chat-item {
       cursor: pointer;
-      color: var(--text);
-      border: 0;
-      width: 100%;
-      text-align: left;
+      display: grid;
+      gap: 4px;
     }
-    .room-item.active, .room-item:hover { background: var(--panel-2); }
-    .dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background: var(--success);
-      display: inline-block;
-    }
-    .user-row {
+    .chat-item.active { border-color: var(--accent); }
+    .friend-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
     }
+    .dot {
+      width: 8px; height: 8px; border-radius: 50%;
+      background: #617985;
+      display: inline-block;
+      margin-right: 6px;
+    }
+    .dot.online { background: #34b7a7; }
     .main {
+      background: var(--chat-bg);
       display: grid;
       grid-template-rows: auto 1fr auto;
       min-height: 0;
     }
     .main-header {
       border-bottom: 1px solid var(--border);
-      padding: 14px 16px;
-      font-weight: 600;
-      background: #1f2024;
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: #18252b;
     }
     .messages {
       overflow: auto;
-      padding: 16px;
+      padding: 14px;
       display: grid;
-      gap: 10px;
+      gap: 8px;
       align-content: start;
     }
     .msg {
-      background: #23252a;
-      border: 1px solid #2f3238;
-      border-radius: 10px;
-      padding: 10px;
+      max-width: min(680px, 85%);
+      border-radius: 8px;
+      padding: 8px 10px;
+      border: 1px solid #2a3c45;
+      white-space: pre-wrap;
+      word-break: break-word;
     }
-    .msg-meta {
-      color: var(--muted);
-      font-size: 12px;
-      margin-bottom: 4px;
+    .msg.mine {
+      justify-self: end;
+      background: var(--my-bubble);
     }
+    .msg.other {
+      justify-self: start;
+      background: var(--other-bubble);
+    }
+    .msg-meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
     .composer {
       border-top: 1px solid var(--border);
-      padding: 12px;
-      background: #1f2024;
+      padding: 10px;
       display: flex;
       gap: 8px;
+      background: #18252b;
     }
     .composer input {
       flex: 1;
-      background: #2b2d31;
+      background: #233138;
     }
+    #remoteAudio, #localAudio { display: none; }
   </style>
 </head>
 <body>
@@ -589,74 +1291,105 @@ function renderHtml() {
         <button class="tab-btn" data-tab="register">Registrace</button>
         <button class="tab-btn" data-tab="verify">Ověření</button>
       </div>
-
       <form id="loginForm" class="form">
         <input id="loginUsername" placeholder="Username" autocomplete="username" />
         <input id="loginPassword" type="password" placeholder="Heslo" autocomplete="current-password" />
         <button type="submit">Přihlásit</button>
       </form>
-
       <form id="registerForm" class="form hidden">
         <input id="registerUsername" placeholder="Username (3-24, a-zA-Z0-9_)" />
         <input id="registerEmail" type="email" placeholder="E-mail" />
         <input id="registerPassword" type="password" placeholder="Heslo (min. 6)" />
         <button type="submit">Registrovat</button>
       </form>
-
       <form id="verifyForm" class="form hidden">
         <input id="verifyUsername" placeholder="Username" />
         <input id="verifyCode" placeholder="6místný kód" />
         <button type="submit">Ověřit účet</button>
       </form>
-
       <p id="authStatus" class="status"></p>
     </div>
   </div>
 
   <div id="chatView" class="layout hidden">
     <aside class="sidebar">
+      <div class="section profile">
+        <img id="myAvatar" class="avatar" />
+        <div>
+          <div id="myUsername"></div>
+          <div class="muted">ID: <span id="myCode"></span></div>
+        </div>
+        <button id="setAvatarBtn" class="small-btn">Avatar</button>
+      </div>
       <div class="section">
-        <h3>Skupiny</h3>
-        <div id="roomList" class="room-list"></div>
-        <button id="addRoomBtn" style="margin-top: 10px;">+ Nová skupina</button>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button id="addFriendBtn" class="small-btn">+ Přítel</button>
+          <button id="newGroupBtn" class="small-btn">+ Skupina</button>
+          <button id="deleteAccountBtn" class="small-btn danger">Smazat účet</button>
+        </div>
       </div>
-      <div class="section" style="min-height: 0;">
-        <h3>Online uživatelé</h3>
-        <div id="onlineList" class="online-list"></div>
+      <div class="section">
+        <div class="section-title">Žádosti</div>
+        <div id="requestsList" class="list"></div>
       </div>
-      <div class="section user-row">
-        <span id="currentUserLabel"></span>
-        <button id="logoutBtn" style="background: var(--danger);">Odhlásit</button>
+      <div class="section" style="min-height:0;">
+        <div class="section-title">Chaty</div>
+        <div id="chatList" class="list" style="max-height:unset; min-height:0;"></div>
+      </div>
+      <div class="section">
+        <button id="logoutBtn" class="small-btn" style="width:100%;">Odhlásit</button>
       </div>
     </aside>
 
     <main class="main">
-      <div id="roomTitle" class="main-header"># obecny</div>
+      <div class="main-header">
+        <div>
+          <div id="chatTitle">Vyber chat</div>
+          <div id="chatSubtitle" class="muted"></div>
+        </div>
+        <div style="display:flex; gap:8px;">
+          <button id="inviteBtn" class="small-btn hidden">Pozvat</button>
+          <button id="deleteGroupBtn" class="small-btn danger hidden">Smazat skupinu</button>
+          <button id="callBtn" class="small-btn">Volat</button>
+          <button id="hangupBtn" class="small-btn hidden">Ukončit hovor</button>
+        </div>
+      </div>
       <div id="messages" class="messages"></div>
       <form id="sendForm" class="composer">
-        <input id="messageInput" maxlength="2000" placeholder="Napište zprávu..." />
+        <input id="messageInput" maxlength="2000" placeholder="Napiš zprávu..." />
         <button type="submit">Odeslat</button>
       </form>
     </main>
   </div>
 
+  <audio id="remoteAudio" autoplay></audio>
+  <audio id="localAudio" autoplay muted></audio>
+
   <script>
     const authView = document.getElementById("authView");
     const chatView = document.getElementById("chatView");
     const authStatus = document.getElementById("authStatus");
-    const roomList = document.getElementById("roomList");
-    const onlineList = document.getElementById("onlineList");
-    const roomTitle = document.getElementById("roomTitle");
     const messagesEl = document.getElementById("messages");
-    const currentUserLabel = document.getElementById("currentUserLabel");
+    const chatListEl = document.getElementById("chatList");
+    const requestsListEl = document.getElementById("requestsList");
 
-    let state = {
+    const state = {
       username: localStorage.getItem("chat_username") || "",
       token: localStorage.getItem("chat_token") || "",
-      rooms: [],
-      activeRoomId: null,
-      pollTimer: null
+      me: null,
+      friends: [],
+      chats: [],
+      activeChatId: null,
+      messages: [],
+      pendingIncoming: [],
+      pendingOutgoing: [],
+      lastSignalId: 0,
+      pollTimer: null,
+      call: null
     };
+
+    const remoteAudio = document.getElementById("remoteAudio");
+    const localAudio = document.getElementById("localAudio");
 
     function setStatus(message, kind) {
       authStatus.textContent = message || "";
@@ -673,10 +1406,6 @@ function renderHtml() {
       setStatus("");
     }
 
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
-    });
-
     function escapeHtml(str) {
       return String(str)
         .replaceAll("&", "&amp;")
@@ -686,11 +1415,22 @@ function renderHtml() {
         .replaceAll("'", "&#039;");
     }
 
+    function initialsFrom(username) {
+      return (username || "?").slice(0, 1).toUpperCase();
+    }
+
+    function avatarUrl(user) {
+      if (user && user.avatarUrl) return user.avatarUrl;
+      const initial = initialsFrom(user ? user.username : "?");
+      const svg = "<svg xmlns='http://www.w3.org/2000/svg' width='96' height='96'><rect width='100%' height='100%' fill='%233a4b55'/><text x='50%' y='56%' font-size='42' text-anchor='middle' fill='white' font-family='Arial'>" + initial + "</text></svg>";
+      return "data:image/svg+xml;utf8," + encodeURIComponent(svg);
+    }
+
     async function api(path, payload) {
       const res = await fetch(path, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload || {})
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -698,6 +1438,330 @@ function renderHtml() {
       }
       return data;
     }
+
+    function currentChat() {
+      return state.chats.find((c) => c.id === state.activeChatId) || null;
+    }
+
+    function ensureLoggedIn() {
+      if (!state.username || !state.token) {
+        throw new Error("Nejsi přihlášen.");
+      }
+    }
+
+    async function syncNow() {
+      try {
+        ensureLoggedIn();
+        const data = await api("/api/sync", {
+          username: state.username,
+          token: state.token,
+          activeChatId: state.activeChatId || 0,
+          sinceSignalId: state.lastSignalId || 0
+        });
+
+        state.me = data.me;
+        state.friends = data.friends || [];
+        state.chats = data.chats || [];
+        state.pendingIncoming = data.pendingIncoming || [];
+        state.pendingOutgoing = data.pendingOutgoing || [];
+        state.messages = data.messages || [];
+        state.lastSignalId = data.lastSignalId || state.lastSignalId;
+
+        if (!state.activeChatId && state.chats.length > 0) {
+          state.activeChatId = state.chats[0].id;
+          return await syncNow();
+        }
+        if (state.activeChatId && !state.chats.find((c) => c.id === state.activeChatId)) {
+          state.activeChatId = state.chats[0] ? state.chats[0].id : null;
+          return await syncNow();
+        }
+
+        renderProfile();
+        renderRequests();
+        renderChats(data.activeChat);
+        renderMessages();
+        await handleSignals(data.signals || []);
+      } catch (err) {
+        if (String(err.message || "").toLowerCase().includes("token")) {
+          logout();
+        }
+      }
+    }
+
+    function renderProfile() {
+      if (!state.me) return;
+      document.getElementById("myUsername").textContent = state.me.username;
+      document.getElementById("myCode").textContent = state.me.userCode;
+      document.getElementById("myAvatar").src = avatarUrl(state.me);
+    }
+
+    function renderRequests() {
+      requestsListEl.innerHTML = "";
+      if (state.pendingIncoming.length === 0 && state.pendingOutgoing.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "muted";
+        empty.textContent = "Bez žádostí";
+        requestsListEl.appendChild(empty);
+      }
+      state.pendingIncoming.forEach((req) => {
+        const row = document.createElement("div");
+        row.className = "friend-item";
+        row.innerHTML =
+          "<div><strong>" + escapeHtml(req.username) + "</strong> <span class='muted'>(" + escapeHtml(req.userCode) + ")</span></div>" +
+          "<div style='display:flex; gap:6px; margin-top:6px;'><button class='small-btn' data-act='accept'>Přijmout</button><button class='small-btn danger' data-act='reject'>Odmítnout</button></div>";
+        row.querySelector("[data-act='accept']").addEventListener("click", async () => {
+          await api("/api/friends/respond", {
+            username: state.username,
+            token: state.token,
+            requesterUsername: req.username,
+            action: "accept"
+          });
+          await syncNow();
+        });
+        row.querySelector("[data-act='reject']").addEventListener("click", async () => {
+          await api("/api/friends/respond", {
+            username: state.username,
+            token: state.token,
+            requesterUsername: req.username,
+            action: "reject"
+          });
+          await syncNow();
+        });
+        requestsListEl.appendChild(row);
+      });
+
+      state.pendingOutgoing.forEach((req) => {
+        const row = document.createElement("div");
+        row.className = "friend-item";
+        row.innerHTML = "<div><strong>" + escapeHtml(req.username) + "</strong> <span class='muted'>(čeká na potvrzení)</span></div>";
+        requestsListEl.appendChild(row);
+      });
+    }
+
+    function renderChats(activeChatInfo) {
+      chatListEl.innerHTML = "";
+      state.chats.forEach((chat) => {
+        const el = document.createElement("div");
+        el.className = "chat-item" + (chat.id === state.activeChatId ? " active" : "");
+        const subtitle = chat.type === "direct"
+          ? ((chat.peer && chat.peer.online ? "online" : "offline") + " • " + (chat.peer ? chat.peer.userCode : ""))
+          : "skupina";
+        el.innerHTML =
+          "<div><strong>" + escapeHtml(chat.title) + "</strong></div>" +
+          "<div class='muted'>" + escapeHtml(subtitle) + "</div>";
+        el.addEventListener("click", async () => {
+          state.activeChatId = chat.id;
+          await syncNow();
+        });
+        chatListEl.appendChild(el);
+      });
+
+      const active = currentChat();
+      document.getElementById("chatTitle").textContent = active ? active.title : "Vyber chat";
+      document.getElementById("chatSubtitle").textContent = active
+        ? (active.type === "direct"
+          ? (active.peer ? "Soukromý chat • " + active.peer.userCode : "Soukromý chat")
+          : "Skupina")
+        : "";
+
+      const inviteBtn = document.getElementById("inviteBtn");
+      const deleteGroupBtn = document.getElementById("deleteGroupBtn");
+      inviteBtn.classList.toggle("hidden", !(active && active.type === "group"));
+      deleteGroupBtn.classList.toggle("hidden", !(active && active.type === "group" && active.isOwner));
+
+      if (activeChatInfo && activeChatInfo.type === "group") {
+        const memberNames = (activeChatInfo.members || []).map((m) => m.username).join(", ");
+        document.getElementById("chatSubtitle").textContent = "Skupina • " + memberNames;
+      }
+    }
+
+    function renderMessages() {
+      const shouldStickToBottom =
+        messagesEl.scrollTop + messagesEl.clientHeight >= messagesEl.scrollHeight - 80;
+      messagesEl.innerHTML = "";
+      state.messages.forEach((m) => {
+        const mine = m.username === state.username;
+        const el = document.createElement("div");
+        el.className = "msg " + (mine ? "mine" : "other");
+        const dt = new Date(Number(m.created_at || 0));
+        el.innerHTML =
+          "<div class='msg-meta'>" +
+          escapeHtml(m.username) +
+          " • " +
+          escapeHtml(dt.toLocaleString("cs-CZ")) +
+          "</div>" +
+          "<div>" +
+          escapeHtml(m.content) +
+          "</div>";
+        messagesEl.appendChild(el);
+      });
+      if (shouldStickToBottom) {
+        messagesEl.scrollTop = messagesEl.scrollHeight;
+      }
+    }
+
+    function logout() {
+      if (state.pollTimer) clearInterval(state.pollTimer);
+      if (state.call) endCallLocal();
+      localStorage.removeItem("chat_username");
+      localStorage.removeItem("chat_token");
+      location.reload();
+    }
+
+    async function startCall() {
+      const chat = currentChat();
+      if (!chat) {
+        alert("Nejprve vyber chat.");
+        return;
+      }
+      if (state.call) {
+        alert("Hovor už běží.");
+        return;
+      }
+
+      let toUsername = null;
+      if (chat.type === "direct") {
+        toUsername = chat.peer ? chat.peer.username : null;
+      } else {
+        toUsername = prompt("Username člena skupiny pro hovor:");
+        if (!toUsername) return;
+      }
+
+      const callToken = crypto.randomUUID();
+      const pc = await createPeerConnection(chat.id, toUsername, callToken);
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+      localAudio.srcObject = stream;
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      state.call = { chatId: chat.id, toUsername, callToken, pc, stream, incoming: false };
+      await sendSignal(chat.id, toUsername, "call-invite", { callToken });
+      await sendSignal(chat.id, toUsername, "webrtc-offer", { callToken, sdp: offer.sdp, type: offer.type });
+      setCallUi(true);
+    }
+
+    async function handleSignals(signals) {
+      for (const signal of signals) {
+        const payload = signal.payload || {};
+        if (signal.type === "call-invite") {
+          if (state.call) continue;
+          const ok = confirm(signal.fromUser + " ti volá. Přijmout?");
+          if (!ok) {
+            await sendSignal(signal.chatId, signal.fromUser, "call-end", { callToken: payload.callToken || "" });
+            continue;
+          }
+          const pc = await createPeerConnection(signal.chatId, signal.fromUser, payload.callToken || "");
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+          localAudio.srcObject = stream;
+          state.call = {
+            chatId: signal.chatId,
+            toUsername: signal.fromUser,
+            callToken: payload.callToken || "",
+            pc,
+            stream,
+            incoming: true
+          };
+          setCallUi(true);
+        } else if (signal.type === "webrtc-offer") {
+          if (!state.call || state.call.callToken !== payload.callToken) continue;
+          await state.call.pc.setRemoteDescription({ type: payload.type || "offer", sdp: payload.sdp });
+          const answer = await state.call.pc.createAnswer();
+          await state.call.pc.setLocalDescription(answer);
+          await sendSignal(signal.chatId, signal.fromUser, "webrtc-answer", {
+            callToken: payload.callToken,
+            sdp: answer.sdp,
+            type: answer.type
+          });
+        } else if (signal.type === "webrtc-answer") {
+          if (!state.call || state.call.callToken !== payload.callToken) continue;
+          await state.call.pc.setRemoteDescription({ type: payload.type || "answer", sdp: payload.sdp });
+        } else if (signal.type === "webrtc-ice") {
+          if (!state.call || state.call.callToken !== payload.callToken) continue;
+          if (payload.candidate) {
+            try {
+              await state.call.pc.addIceCandidate(payload.candidate);
+            } catch {
+              // Ignore stale ICE candidates.
+            }
+          }
+        } else if (signal.type === "call-end") {
+          if (!state.call) continue;
+          if (payload.callToken && state.call.callToken && payload.callToken !== state.call.callToken) continue;
+          endCallLocal();
+          alert("Hovor ukončen.");
+        }
+      }
+    }
+
+    async function createPeerConnection(chatId, toUsername, callToken) {
+      const pc = new RTCPeerConnection({
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+      });
+      pc.ontrack = (event) => {
+        if (event.streams && event.streams[0]) {
+          remoteAudio.srcObject = event.streams[0];
+        }
+      };
+      pc.onicecandidate = async (event) => {
+        if (!event.candidate) return;
+        await sendSignal(chatId, toUsername, "webrtc-ice", {
+          callToken,
+          candidate: event.candidate
+        });
+      };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "failed" || pc.connectionState === "closed" || pc.connectionState === "disconnected") {
+          if (state.call && state.call.pc === pc) {
+            endCallLocal();
+          }
+        }
+      };
+      return pc;
+    }
+
+    async function sendSignal(chatId, toUsername, type, payload) {
+      await api("/api/calls/signal", {
+        username: state.username,
+        token: state.token,
+        chatId,
+        toUsername,
+        type,
+        payload
+      });
+    }
+
+    async function hangup() {
+      if (!state.call) return;
+      const { chatId, toUsername, callToken } = state.call;
+      try {
+        await sendSignal(chatId, toUsername, "call-end", { callToken });
+      } catch {}
+      endCallLocal();
+    }
+
+    function endCallLocal() {
+      if (!state.call) return;
+      try { state.call.pc.close(); } catch {}
+      try {
+        state.call.stream.getTracks().forEach((t) => t.stop());
+      } catch {}
+      remoteAudio.srcObject = null;
+      localAudio.srcObject = null;
+      state.call = null;
+      setCallUi(false);
+    }
+
+    function setCallUi(active) {
+      document.getElementById("hangupBtn").classList.toggle("hidden", !active);
+      document.getElementById("callBtn").classList.toggle("hidden", active);
+    }
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
 
     document.getElementById("registerForm").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -738,34 +1802,26 @@ function renderHtml() {
         state.token = data.token;
         localStorage.setItem("chat_username", state.username);
         localStorage.setItem("chat_token", state.token);
-        enterChat();
+        authView.classList.add("hidden");
+        chatView.classList.remove("hidden");
+        await syncNow();
+        if (state.pollTimer) clearInterval(state.pollTimer);
+        state.pollTimer = setInterval(syncNow, 2500);
       } catch (err) {
         setStatus(err.message, "error");
       }
     });
 
-    document.getElementById("logoutBtn").addEventListener("click", () => {
-      if (state.pollTimer) {
-        clearInterval(state.pollTimer);
-      }
-      localStorage.removeItem("chat_username");
-      localStorage.removeItem("chat_token");
-      state = { username: "", token: "", rooms: [], activeRoomId: null, pollTimer: null };
-      chatView.classList.add("hidden");
-      authView.classList.remove("hidden");
-      switchTab("login");
-    });
+    document.getElementById("logoutBtn").addEventListener("click", logout);
 
-    document.getElementById("addRoomBtn").addEventListener("click", async () => {
-      const name = prompt("Název nové skupiny:");
-      if (!name) {
-        return;
-      }
+    document.getElementById("addFriendBtn").addEventListener("click", async () => {
+      const targetCode = prompt("Zadej 8místný kód uživatele:");
+      if (!targetCode) return;
       try {
-        await api("/api/rooms", {
-          name,
+        await api("/api/friends/request", {
           username: state.username,
-          token: state.token
+          token: state.token,
+          targetCode
         });
         await syncNow();
       } catch (err) {
@@ -773,18 +1829,115 @@ function renderHtml() {
       }
     });
 
-    document.getElementById("sendForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const input = document.getElementById("messageInput");
-      const content = input.value.trim();
-      if (!content || !state.activeRoomId) {
-        return;
-      }
+    document.getElementById("newGroupBtn").addEventListener("click", async () => {
+      const name = prompt("Název nové skupiny:");
+      if (!name) return;
+      const inviteCodesRaw = prompt("Kódy přátel pro pozvánku (oddělené čárkou, volitelné):", "");
+      const inviteCodes = inviteCodesRaw
+        ? inviteCodesRaw.split(",").map((x) => x.trim()).filter(Boolean)
+        : [];
       try {
-        await api("/api/messages", {
-          roomId: state.activeRoomId,
+        const data = await api("/api/groups/create", {
           username: state.username,
           token: state.token,
+          name,
+          inviteCodes
+        });
+        state.activeChatId = data.chatId;
+        await syncNow();
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+
+    document.getElementById("inviteBtn").addEventListener("click", async () => {
+      const chat = currentChat();
+      if (!chat || chat.type !== "group") return;
+      const targetCode = prompt("Kód přítele pro pozvání do skupiny:");
+      if (!targetCode) return;
+      try {
+        await api("/api/groups/invite", {
+          username: state.username,
+          token: state.token,
+          chatId: chat.id,
+          targetCode
+        });
+        await syncNow();
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+
+    document.getElementById("deleteGroupBtn").addEventListener("click", async () => {
+      const chat = currentChat();
+      if (!chat || chat.type !== "group") return;
+      const ok = confirm("Opravdu smazat skupinu?");
+      if (!ok) return;
+      try {
+        await api("/api/groups/delete", {
+          username: state.username,
+          token: state.token,
+          chatId: chat.id
+        });
+        state.activeChatId = null;
+        await syncNow();
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+
+    document.getElementById("setAvatarBtn").addEventListener("click", async () => {
+      const next = prompt("URL profilového obrázku (https://...):", state.me && state.me.avatarUrl ? state.me.avatarUrl : "");
+      if (next === null) return;
+      try {
+        await api("/api/profile", {
+          username: state.username,
+          token: state.token,
+          avatarUrl: next
+        });
+        await syncNow();
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+
+    document.getElementById("deleteAccountBtn").addEventListener("click", async () => {
+      const ok = confirm("Chceš zahájit mazání účtu? Přijde potvrzovací kód na e-mail.");
+      if (!ok) return;
+      try {
+        await api("/api/account/delete/request", {
+          username: state.username,
+          token: state.token
+        });
+        const code = prompt("Zadej kód z e-mailu pro finální smazání účtu:");
+        if (!code) return;
+        await api("/api/account/delete/confirm", {
+          username: state.username,
+          token: state.token,
+          code
+        });
+        alert("Účet smazán.");
+        logout();
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+
+    document.getElementById("sendForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const chat = currentChat();
+      if (!chat) {
+        alert("Vyber chat.");
+        return;
+      }
+      const input = document.getElementById("messageInput");
+      const content = input.value.trim();
+      if (!content) return;
+      try {
+        await api("/api/messages", {
+          username: state.username,
+          token: state.token,
+          chatId: chat.id,
           content
         });
         input.value = "";
@@ -794,99 +1947,20 @@ function renderHtml() {
       }
     });
 
-    async function syncNow() {
-      if (!state.username || !state.activeRoomId) {
-        return;
+    document.getElementById("callBtn").addEventListener("click", startCall);
+    document.getElementById("hangupBtn").addEventListener("click", hangup);
+
+    window.addEventListener("beforeunload", () => {
+      if (state.call) {
+        try { state.call.stream.getTracks().forEach((t) => t.stop()); } catch {}
       }
-      try {
-        const data = await api("/api/sync", {
-          username: state.username,
-          roomId: state.activeRoomId
-        });
-        state.rooms = data.rooms || [];
-
-        if (!state.activeRoomId && state.rooms.length > 0) {
-          state.activeRoomId = state.rooms[0].id;
-        }
-        if (!state.rooms.find((r) => r.id === state.activeRoomId) && state.rooms.length > 0) {
-          state.activeRoomId = state.rooms[0].id;
-        }
-
-        renderRooms();
-        renderOnline(data.onlineUsers || []);
-        renderMessages(data.messages || []);
-      } catch (err) {
-        if (String(err.message || "").toLowerCase().includes("token")) {
-          localStorage.removeItem("chat_username");
-          localStorage.removeItem("chat_token");
-          location.reload();
-        }
-      }
-    }
-
-    function renderRooms() {
-      roomList.innerHTML = "";
-      state.rooms.forEach((room) => {
-        const btn = document.createElement("button");
-        btn.className = "room-item" + (room.id === state.activeRoomId ? " active" : "");
-        btn.textContent = "# " + room.name;
-        btn.addEventListener("click", async () => {
-          state.activeRoomId = room.id;
-          renderRooms();
-          await syncNow();
-        });
-        roomList.appendChild(btn);
-      });
-
-      const active = state.rooms.find((r) => r.id === state.activeRoomId);
-      roomTitle.textContent = active ? "# " + active.name : "#";
-    }
-
-    function renderOnline(users) {
-      onlineList.innerHTML = "";
-      users.forEach((u) => {
-        const row = document.createElement("div");
-        row.innerHTML = '<span class="dot"></span> ' + escapeHtml(u.username);
-        onlineList.appendChild(row);
-      });
-    }
-
-    function renderMessages(messages) {
-      const shouldStickToBottom =
-        messagesEl.scrollTop + messagesEl.clientHeight >= messagesEl.scrollHeight - 80;
-
-      messagesEl.innerHTML = "";
-      messages.forEach((m) => {
-        const created = new Date(m.created_at + "Z");
-        const el = document.createElement("div");
-        el.className = "msg";
-        el.innerHTML =
-          '<div class="msg-meta"><strong>' + escapeHtml(m.username) + '</strong> • ' +
-          escapeHtml(created.toLocaleString("cs-CZ")) + "</div>" +
-          '<div class="msg-content">' + escapeHtml(m.content) + "</div>";
-        messagesEl.appendChild(el);
-      });
-
-      if (shouldStickToBottom) {
-        messagesEl.scrollTop = messagesEl.scrollHeight;
-      }
-    }
-
-    function enterChat() {
-      authView.classList.add("hidden");
-      chatView.classList.remove("hidden");
-      currentUserLabel.textContent = state.username;
-      if (state.pollTimer) {
-        clearInterval(state.pollTimer);
-      }
-
-      state.activeRoomId = state.activeRoomId || 1;
-      syncNow();
-      state.pollTimer = setInterval(syncNow, 2500);
-    }
+    });
 
     if (state.username && state.token) {
-      enterChat();
+      authView.classList.add("hidden");
+      chatView.classList.remove("hidden");
+      syncNow();
+      state.pollTimer = setInterval(syncNow, 2500);
     }
   </script>
 </body>
