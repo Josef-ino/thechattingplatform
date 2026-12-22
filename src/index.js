@@ -846,6 +846,7 @@ async function handleCallSignal(request, env) {
 
   const allowedTypes = new Set([
     "call-invite",
+    "call-join-request",
     "webrtc-offer",
     "webrtc-answer",
     "webrtc-ice",
@@ -1195,6 +1196,9 @@ function renderHtml() {
       font-size: 12px;
       padding: 7px 8px;
     }
+    .call-btn {
+      background: #1fa855;
+    }
     .danger { background: var(--danger); }
     .section-title {
       font-size: 12px;
@@ -1280,6 +1284,80 @@ function renderHtml() {
       flex: 1;
       background: #233138;
     }
+    .modal-layer {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.6);
+      display: grid;
+      place-items: center;
+      z-index: 20;
+      padding: 16px;
+    }
+    .modal-card {
+      width: 100%;
+      max-width: 440px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px;
+    }
+    .modal-title {
+      font-weight: 700;
+      margin-bottom: 10px;
+    }
+    .modal-content {
+      display: grid;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .toast-wrap {
+      position: fixed;
+      top: 14px;
+      right: 14px;
+      z-index: 25;
+      display: grid;
+      gap: 8px;
+      width: min(440px, calc(100vw - 28px));
+    }
+    .toast {
+      border-radius: 10px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      background: #1e2b33;
+      color: var(--text);
+      font-size: 13px;
+    }
+    .toast.error {
+      background: #44222a;
+      border-color: #6a2a3a;
+    }
+    .call-window {
+      position: fixed;
+      right: 14px;
+      bottom: 14px;
+      z-index: 30;
+      width: min(360px, calc(100vw - 28px));
+      background: #162227;
+      border: 1px solid #2d424d;
+      border-radius: 12px;
+      padding: 12px;
+      display: grid;
+      gap: 10px;
+      box-shadow: 0 12px 30px rgba(0,0,0,0.35);
+    }
+    .call-window-title { font-weight: 700; }
+    .call-window-status { font-size: 13px; color: var(--muted); }
+    .call-window-actions {
+      display: flex;
+      gap: 8px;
+      justify-content: flex-end;
+      flex-wrap: wrap;
+    }
     #remoteAudio, #localAudio { display: none; }
   </style>
 </head>
@@ -1350,8 +1428,7 @@ function renderHtml() {
         <div style="display:flex; gap:8px;">
           <button id="inviteBtn" class="small-btn hidden">Pozvat</button>
           <button id="deleteGroupBtn" class="small-btn danger hidden">Smazat skupinu</button>
-          <button id="callBtn" class="small-btn">Volat</button>
-          <button id="hangupBtn" class="small-btn hidden">Ukončit hovor</button>
+          <button id="callBtn" class="small-btn call-btn">Volat</button>
         </div>
       </div>
       <div id="messages" class="messages"></div>
@@ -1365,6 +1442,32 @@ function renderHtml() {
   <audio id="remoteAudio" autoplay></audio>
   <audio id="localAudio" autoplay muted></audio>
 
+  <div id="modalLayer" class="modal-layer hidden">
+    <div class="modal-card">
+      <div id="modalTitle" class="modal-title"></div>
+      <form id="modalForm">
+        <div id="modalContent" class="modal-content"></div>
+        <div class="modal-actions">
+          <button id="modalCancelBtn" type="button" class="small-btn">Zrušit</button>
+          <button id="modalSubmitBtn" type="submit" class="small-btn">Potvrdit</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toastWrap" class="toast-wrap"></div>
+
+  <div id="callWindow" class="call-window hidden">
+    <div class="call-window-title" id="callWindowTitle">Hovor</div>
+    <div class="call-window-status" id="callWindowStatus"></div>
+    <div class="call-window-actions">
+      <button id="callAcceptBtn" class="small-btn hidden">Připojit se</button>
+      <button id="callDeclineBtn" class="small-btn danger hidden">Odmítnout</button>
+      <button id="callMuteBtn" class="small-btn hidden">Ztlumit mikrofon</button>
+      <button id="callEndBtn" class="small-btn danger hidden">Ukončit hovor</button>
+    </div>
+  </div>
+
   <script>
     const authView = document.getElementById("authView");
     const chatView = document.getElementById("chatView");
@@ -1372,6 +1475,22 @@ function renderHtml() {
     const messagesEl = document.getElementById("messages");
     const chatListEl = document.getElementById("chatList");
     const requestsListEl = document.getElementById("requestsList");
+    const remoteAudio = document.getElementById("remoteAudio");
+    const localAudio = document.getElementById("localAudio");
+    const callWindow = document.getElementById("callWindow");
+    const callWindowTitle = document.getElementById("callWindowTitle");
+    const callWindowStatus = document.getElementById("callWindowStatus");
+    const callAcceptBtn = document.getElementById("callAcceptBtn");
+    const callDeclineBtn = document.getElementById("callDeclineBtn");
+    const callMuteBtn = document.getElementById("callMuteBtn");
+    const callEndBtn = document.getElementById("callEndBtn");
+    const modalLayer = document.getElementById("modalLayer");
+    const modalTitle = document.getElementById("modalTitle");
+    const modalContent = document.getElementById("modalContent");
+    const modalForm = document.getElementById("modalForm");
+    const modalCancelBtn = document.getElementById("modalCancelBtn");
+    const modalSubmitBtn = document.getElementById("modalSubmitBtn");
+    const toastWrap = document.getElementById("toastWrap");
 
     const state = {
       username: localStorage.getItem("chat_username") || "",
@@ -1385,11 +1504,12 @@ function renderHtml() {
       pendingOutgoing: [],
       lastSignalId: 0,
       pollTimer: null,
-      call: null
+      call: null,
+      pendingInvite: null,
+      lastSyncErrorAt: 0
     };
 
-    const remoteAudio = document.getElementById("remoteAudio");
-    const localAudio = document.getElementById("localAudio");
+    let activeModalResolver = null;
 
     function setStatus(message, kind) {
       authStatus.textContent = message || "";
@@ -1426,6 +1546,75 @@ function renderHtml() {
       return "data:image/svg+xml;utf8," + encodeURIComponent(svg);
     }
 
+    function notify(message, type) {
+      const el = document.createElement("div");
+      el.className = "toast" + (type === "error" ? " error" : "");
+      el.textContent = message;
+      toastWrap.appendChild(el);
+      setTimeout(() => el.remove(), 3500);
+    }
+
+    function showModal({ title, bodyHtml, submitText = "Potvrdit", cancelText = "Zrušit", danger = false, hideCancel = false }) {
+      if (activeModalResolver) {
+        activeModalResolver({ ok: false, values: {} });
+      }
+      modalTitle.textContent = title;
+      modalContent.innerHTML = bodyHtml;
+      modalSubmitBtn.textContent = submitText;
+      modalCancelBtn.textContent = cancelText;
+      modalSubmitBtn.classList.toggle("danger", !!danger);
+      modalCancelBtn.classList.toggle("hidden", !!hideCancel);
+      modalLayer.classList.remove("hidden");
+
+      return new Promise((resolve) => {
+        activeModalResolver = resolve;
+        const firstInput = modalContent.querySelector("input,textarea,select");
+        if (firstInput) firstInput.focus();
+      });
+    }
+
+    function closeModal(result) {
+      modalLayer.classList.add("hidden");
+      const resolver = activeModalResolver;
+      activeModalResolver = null;
+      if (resolver) resolver(result || { ok: false, values: {} });
+    }
+
+    modalForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const formData = new FormData(modalForm);
+      const values = {};
+      for (const [k, v] of formData.entries()) values[k] = String(v);
+      closeModal({ ok: true, values });
+    });
+    modalCancelBtn.addEventListener("click", () => closeModal({ ok: false, values: {} }));
+
+    async function askText({ title, label, name, placeholder = "", value = "", submitText = "Potvrdit", danger = false }) {
+      const res = await showModal({
+        title,
+        submitText,
+        danger,
+        bodyHtml: '<label class="muted">' + escapeHtml(label) + '</label><input name="' + escapeHtml(name) + '" placeholder="' + escapeHtml(placeholder) + '" value="' + escapeHtml(value) + '" />'
+      });
+      if (!res.ok) return null;
+      return (res.values[name] || "").trim();
+    }
+
+    async function askForm({ title, submitText, bodyHtml, danger = false }) {
+      const res = await showModal({ title, submitText, bodyHtml, danger });
+      return res.ok ? res.values : null;
+    }
+
+    async function askConfirm({ title, message, submitText = "Potvrdit", danger = true }) {
+      const res = await showModal({
+        title,
+        submitText,
+        danger,
+        bodyHtml: '<div>' + escapeHtml(message) + '</div>'
+      });
+      return !!res.ok;
+    }
+
     async function api(path, payload) {
       const res = await fetch(path, {
         method: "POST",
@@ -1447,6 +1636,56 @@ function renderHtml() {
       if (!state.username || !state.token) {
         throw new Error("Nejsi přihlášen.");
       }
+    }
+
+    function setCallWindowState(config) {
+      if (!config) {
+        callWindow.classList.add("hidden");
+        return;
+      }
+      callWindow.classList.remove("hidden");
+      callWindowTitle.textContent = config.title || "Hovor";
+      callWindowStatus.textContent = config.status || "";
+      callAcceptBtn.classList.toggle("hidden", !config.showAccept);
+      callDeclineBtn.classList.toggle("hidden", !config.showDecline);
+      callMuteBtn.classList.toggle("hidden", !config.showMute);
+      callEndBtn.classList.toggle("hidden", !config.showEnd);
+      if (config.muted !== undefined) {
+        callMuteBtn.textContent = config.muted ? "Zapnout mikrofon" : "Vypnout mikrofon";
+      }
+    }
+
+    function renderCallWindow() {
+      if (state.pendingInvite) {
+        const isGroup = !!state.pendingInvite.group;
+        setCallWindowState({
+          title: isGroup ? "Skupinový hovor" : "Příchozí hovor",
+          status: isGroup
+            ? (state.pendingInvite.fromUser + " spustil hovor. Chceš se účastnit?")
+            : (state.pendingInvite.fromUser + " ti volá."),
+          showAccept: true,
+          showDecline: true,
+          showMute: false,
+          showEnd: false
+        });
+        return;
+      }
+      if (!state.call) {
+        setCallWindowState(null);
+        return;
+      }
+      const isConnected = Object.keys(state.call.peers).some((u) => state.call.peers[u].connected);
+      setCallWindowState({
+        title: state.call.isGroup ? "Skupinový hovor" : "Hovor",
+        status: isConnected
+          ? "Hovor probíhá"
+          : (state.call.host ? "Volání..." : "Připojování..."),
+        showAccept: false,
+        showDecline: false,
+        showMute: true,
+        showEnd: true,
+        muted: !!state.call.muted
+      });
     }
 
     async function syncNow() {
@@ -1473,7 +1712,7 @@ function renderHtml() {
         }
         if (state.activeChatId && !state.chats.find((c) => c.id === state.activeChatId)) {
           state.activeChatId = state.chats[0] ? state.chats[0].id : null;
-          return await syncNow();
+          state.messages = [];
         }
 
         renderProfile();
@@ -1481,9 +1720,17 @@ function renderHtml() {
         renderChats(data.activeChat);
         renderMessages();
         await handleSignals(data.signals || []);
+        renderCallWindow();
       } catch (err) {
-        if (String(err.message || "").toLowerCase().includes("token")) {
+        const msg = String(err.message || "");
+        if (msg.toLowerCase().includes("token")) {
           logout();
+          return;
+        }
+        const now = Date.now();
+        if (now - state.lastSyncErrorAt > 6000) {
+          state.lastSyncErrorAt = now;
+          notify("Sync chyba: " + msg, "error");
         }
       }
     }
@@ -1510,22 +1757,32 @@ function renderHtml() {
           "<div><strong>" + escapeHtml(req.username) + "</strong> <span class='muted'>(" + escapeHtml(req.userCode) + ")</span></div>" +
           "<div style='display:flex; gap:6px; margin-top:6px;'><button class='small-btn' data-act='accept'>Přijmout</button><button class='small-btn danger' data-act='reject'>Odmítnout</button></div>";
         row.querySelector("[data-act='accept']").addEventListener("click", async () => {
-          await api("/api/friends/respond", {
-            username: state.username,
-            token: state.token,
-            requesterUsername: req.username,
-            action: "accept"
-          });
-          await syncNow();
+          try {
+            await api("/api/friends/respond", {
+              username: state.username,
+              token: state.token,
+              requesterUsername: req.username,
+              action: "accept"
+            });
+            await syncNow();
+            notify("Žádost přijata.");
+          } catch (err) {
+            notify(err.message, "error");
+          }
         });
         row.querySelector("[data-act='reject']").addEventListener("click", async () => {
-          await api("/api/friends/respond", {
-            username: state.username,
-            token: state.token,
-            requesterUsername: req.username,
-            action: "reject"
-          });
-          await syncNow();
+          try {
+            await api("/api/friends/respond", {
+              username: state.username,
+              token: state.token,
+              requesterUsername: req.username,
+              action: "reject"
+            });
+            await syncNow();
+            notify("Žádost odmítnuta.");
+          } catch (err) {
+            notify(err.message, "error");
+          }
         });
         requestsListEl.appendChild(row);
       });
@@ -1602,123 +1859,74 @@ function renderHtml() {
 
     function logout() {
       if (state.pollTimer) clearInterval(state.pollTimer);
-      if (state.call) endCallLocal();
+      endCallLocal();
       localStorage.removeItem("chat_username");
       localStorage.removeItem("chat_token");
       location.reload();
     }
 
-    async function startCall() {
-      const chat = currentChat();
-      if (!chat) {
-        alert("Nejprve vyber chat.");
-        return;
-      }
-      if (state.call) {
-        alert("Hovor už běží.");
-        return;
-      }
+    function newCallState({ chatId, callToken, isGroup, host, hostUser }) {
+      return {
+        chatId,
+        callToken,
+        isGroup,
+        host,
+        hostUser,
+        stream: null,
+        muted: false,
+        peers: {}
+      };
+    }
 
-      let toUsername = null;
-      if (chat.type === "direct") {
-        toUsername = chat.peer ? chat.peer.username : null;
-      } else {
-        toUsername = prompt("Username člena skupiny pro hovor:");
-        if (!toUsername) return;
-      }
-
-      const callToken = crypto.randomUUID();
-      const pc = await createPeerConnection(chat.id, toUsername, callToken);
+    async function ensureLocalStream() {
+      if (!state.call) throw new Error("Chybí call state.");
+      if (state.call.stream) return state.call.stream;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+      state.call.stream = stream;
       localAudio.srcObject = stream;
-
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-
-      state.call = { chatId: chat.id, toUsername, callToken, pc, stream, incoming: false };
-      await sendSignal(chat.id, toUsername, "call-invite", { callToken });
-      await sendSignal(chat.id, toUsername, "webrtc-offer", { callToken, sdp: offer.sdp, type: offer.type });
-      setCallUi(true);
+      return stream;
     }
 
-    async function handleSignals(signals) {
-      for (const signal of signals) {
-        const payload = signal.payload || {};
-        if (signal.type === "call-invite") {
-          if (state.call) continue;
-          const ok = confirm(signal.fromUser + " ti volá. Přijmout?");
-          if (!ok) {
-            await sendSignal(signal.chatId, signal.fromUser, "call-end", { callToken: payload.callToken || "" });
-            continue;
-          }
-          const pc = await createPeerConnection(signal.chatId, signal.fromUser, payload.callToken || "");
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-          stream.getTracks().forEach((t) => pc.addTrack(t, stream));
-          localAudio.srcObject = stream;
-          state.call = {
-            chatId: signal.chatId,
-            toUsername: signal.fromUser,
-            callToken: payload.callToken || "",
-            pc,
-            stream,
-            incoming: true
-          };
-          setCallUi(true);
-        } else if (signal.type === "webrtc-offer") {
-          if (!state.call || state.call.callToken !== payload.callToken) continue;
-          await state.call.pc.setRemoteDescription({ type: payload.type || "offer", sdp: payload.sdp });
-          const answer = await state.call.pc.createAnswer();
-          await state.call.pc.setLocalDescription(answer);
-          await sendSignal(signal.chatId, signal.fromUser, "webrtc-answer", {
-            callToken: payload.callToken,
-            sdp: answer.sdp,
-            type: answer.type
-          });
-        } else if (signal.type === "webrtc-answer") {
-          if (!state.call || state.call.callToken !== payload.callToken) continue;
-          await state.call.pc.setRemoteDescription({ type: payload.type || "answer", sdp: payload.sdp });
-        } else if (signal.type === "webrtc-ice") {
-          if (!state.call || state.call.callToken !== payload.callToken) continue;
-          if (payload.candidate) {
-            try {
-              await state.call.pc.addIceCandidate(payload.candidate);
-            } catch {
-              // Ignore stale ICE candidates.
-            }
-          }
-        } else if (signal.type === "call-end") {
-          if (!state.call) continue;
-          if (payload.callToken && state.call.callToken && payload.callToken !== state.call.callToken) continue;
-          endCallLocal();
-          alert("Hovor ukončen.");
-        }
+    async function ensurePeer(peerUsername) {
+      if (!state.call) throw new Error("Chybí call state.");
+      if (state.call.peers[peerUsername]) {
+        return state.call.peers[peerUsername].pc;
       }
-    }
-
-    async function createPeerConnection(chatId, toUsername, callToken) {
       const pc = new RTCPeerConnection({
         iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
       });
+      state.call.peers[peerUsername] = { pc, connected: false };
       pc.ontrack = (event) => {
         if (event.streams && event.streams[0]) {
           remoteAudio.srcObject = event.streams[0];
         }
       };
       pc.onicecandidate = async (event) => {
-        if (!event.candidate) return;
-        await sendSignal(chatId, toUsername, "webrtc-ice", {
-          callToken,
-          candidate: event.candidate
-        });
+        if (!event.candidate || !state.call) return;
+        try {
+          await sendSignal(state.call.chatId, peerUsername, "webrtc-ice", {
+            callToken: state.call.callToken,
+            candidate: event.candidate
+          });
+        } catch {}
       };
       pc.onconnectionstatechange = () => {
+        const item = state.call && state.call.peers[peerUsername];
+        if (!item) return;
+        item.connected = pc.connectionState === "connected";
         if (pc.connectionState === "failed" || pc.connectionState === "closed" || pc.connectionState === "disconnected") {
-          if (state.call && state.call.pc === pc) {
+          delete state.call.peers[peerUsername];
+          if (state.call && Object.keys(state.call.peers).length === 0 && !state.pendingInvite) {
             endCallLocal();
+          } else {
+            renderCallWindow();
           }
+        } else {
+          renderCallWindow();
         }
       };
+      const stream = await ensureLocalStream();
+      stream.getTracks().forEach((t) => pc.addTrack(t, stream));
       return pc;
     }
 
@@ -1727,41 +1935,221 @@ function renderHtml() {
         username: state.username,
         token: state.token,
         chatId,
-        toUsername,
+        toUsername: toUsername || null,
         type,
         payload
       });
     }
 
-    async function hangup() {
-      if (!state.call) return;
-      const { chatId, toUsername, callToken } = state.call;
+    async function sendOfferTo(peerUsername) {
+      const pc = await ensurePeer(peerUsername);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await sendSignal(state.call.chatId, peerUsername, "webrtc-offer", {
+        callToken: state.call.callToken,
+        sdp: offer.sdp,
+        type: offer.type
+      });
+    }
+
+    async function startCall() {
+      const chat = currentChat();
+      if (!chat) {
+        notify("Nejprve vyber chat.", "error");
+        return;
+      }
+      if (state.call || state.pendingInvite) {
+        notify("Jiný hovor už běží nebo čeká.", "error");
+        return;
+      }
       try {
-        await sendSignal(chatId, toUsername, "call-end", { callToken });
+        const isGroup = chat.type === "group";
+        const callToken = crypto.randomUUID();
+        state.call = newCallState({
+          chatId: chat.id,
+          callToken,
+          isGroup,
+          host: true,
+          hostUser: state.username
+        });
+        await ensureLocalStream();
+        if (isGroup) {
+          await sendSignal(chat.id, null, "call-invite", {
+            callToken,
+            group: true,
+            host: state.username
+          });
+          notify("Skupinový hovor spuštěn. Čekám na připojení.");
+        } else {
+          const peer = chat.peer ? chat.peer.username : null;
+          if (!peer) throw new Error("Nelze určit protistranu.");
+          await sendSignal(chat.id, peer, "call-invite", { callToken, group: false, host: state.username });
+          await sendOfferTo(peer);
+        }
+        renderCallWindow();
+      } catch (err) {
+        endCallLocal();
+        notify("Nepodařilo se spustit hovor: " + err.message, "error");
+      }
+    }
+
+    async function acceptPendingInvite() {
+      if (!state.pendingInvite) return;
+      try {
+        const inv = state.pendingInvite;
+        state.pendingInvite = null;
+        state.call = newCallState({
+          chatId: inv.chatId,
+          callToken: inv.callToken,
+          isGroup: inv.group,
+          host: false,
+          hostUser: inv.fromUser
+        });
+        await ensureLocalStream();
+        if (inv.group) {
+          await sendSignal(inv.chatId, inv.fromUser, "call-join-request", { callToken: inv.callToken });
+        } else if (inv.offer) {
+          const pc = await ensurePeer(inv.offer.fromUser);
+          await pc.setRemoteDescription({ type: inv.offer.payload.type || "offer", sdp: inv.offer.payload.sdp });
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          await sendSignal(inv.chatId, inv.offer.fromUser, "webrtc-answer", {
+            callToken: inv.callToken,
+            sdp: answer.sdp,
+            type: answer.type
+          });
+        }
+        renderCallWindow();
+      } catch (err) {
+        state.pendingInvite = null;
+        endCallLocal();
+        notify("Nepodařilo se přijmout hovor: " + err.message, "error");
+      }
+    }
+
+    async function declinePendingInvite() {
+      if (!state.pendingInvite) return;
+      const inv = state.pendingInvite;
+      state.pendingInvite = null;
+      try {
+        await sendSignal(inv.chatId, inv.fromUser, "call-end", { callToken: inv.callToken });
+      } catch {}
+      renderCallWindow();
+    }
+
+    async function handleSignals(signals) {
+      for (const signal of signals) {
+        const payload = signal.payload || {};
+        const token = payload.callToken || "";
+
+        if (signal.type === "call-invite") {
+          if (state.call || state.pendingInvite) continue;
+          state.pendingInvite = {
+            chatId: signal.chatId,
+            fromUser: signal.fromUser,
+            callToken: token,
+            group: !!payload.group
+          };
+          renderCallWindow();
+        } else if (signal.type === "call-join-request") {
+          if (!state.call || !state.call.host || !state.call.isGroup) continue;
+          if (state.call.callToken !== token) continue;
+          try {
+            await sendOfferTo(signal.fromUser);
+          } catch (err) {
+            notify("Nelze připojit " + signal.fromUser + ": " + err.message, "error");
+          }
+        } else if (signal.type === "webrtc-offer") {
+          if (!state.call || state.call.callToken !== token) {
+            if (state.pendingInvite && state.pendingInvite.callToken === token) {
+              state.pendingInvite.offer = { fromUser: signal.fromUser, payload };
+            }
+            continue;
+          }
+          const pc = await ensurePeer(signal.fromUser);
+          await pc.setRemoteDescription({ type: payload.type || "offer", sdp: payload.sdp });
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          await sendSignal(signal.chatId, signal.fromUser, "webrtc-answer", {
+            callToken: token,
+            sdp: answer.sdp,
+            type: answer.type
+          });
+        } else if (signal.type === "webrtc-answer") {
+          if (!state.call || state.call.callToken !== token) continue;
+          const peer = state.call.peers[signal.fromUser];
+          if (!peer) continue;
+          await peer.pc.setRemoteDescription({ type: payload.type || "answer", sdp: payload.sdp });
+        } else if (signal.type === "webrtc-ice") {
+          if (!state.call || state.call.callToken !== token) continue;
+          const pc = await ensurePeer(signal.fromUser);
+          if (payload.candidate) {
+            try {
+              await pc.addIceCandidate(payload.candidate);
+            } catch {}
+          }
+        } else if (signal.type === "call-end") {
+          if (state.pendingInvite && state.pendingInvite.callToken === token) {
+            state.pendingInvite = null;
+            renderCallWindow();
+            notify("Hovor zrušen.");
+            continue;
+          }
+          if (!state.call || (token && state.call.callToken !== token)) continue;
+          endCallLocal();
+          notify("Hovor ukončen.");
+        }
+      }
+    }
+
+    function toggleMute() {
+      if (!state.call || !state.call.stream) return;
+      state.call.muted = !state.call.muted;
+      state.call.stream.getAudioTracks().forEach((t) => {
+        t.enabled = !state.call.muted;
+      });
+      renderCallWindow();
+    }
+
+    async function endCallRemoteAndLocal() {
+      if (state.pendingInvite) {
+        await declinePendingInvite();
+        return;
+      }
+      if (!state.call) return;
+      try {
+        const toUser = state.call.isGroup ? null : Object.keys(state.call.peers)[0] || state.call.hostUser || null;
+        await sendSignal(state.call.chatId, toUser, "call-end", { callToken: state.call.callToken });
       } catch {}
       endCallLocal();
     }
 
     function endCallLocal() {
-      if (!state.call) return;
-      try { state.call.pc.close(); } catch {}
-      try {
-        state.call.stream.getTracks().forEach((t) => t.stop());
-      } catch {}
+      if (state.call) {
+        Object.values(state.call.peers).forEach((peer) => {
+          try { peer.pc.close(); } catch {}
+        });
+        try {
+          if (state.call.stream) {
+            state.call.stream.getTracks().forEach((t) => t.stop());
+          }
+        } catch {}
+      }
       remoteAudio.srcObject = null;
       localAudio.srcObject = null;
       state.call = null;
-      setCallUi(false);
-    }
-
-    function setCallUi(active) {
-      document.getElementById("hangupBtn").classList.toggle("hidden", !active);
-      document.getElementById("callBtn").classList.toggle("hidden", active);
+      state.pendingInvite = null;
+      renderCallWindow();
     }
 
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
+
+    callAcceptBtn.addEventListener("click", acceptPendingInvite);
+    callDeclineBtn.addEventListener("click", declinePendingInvite);
+    callMuteBtn.addEventListener("click", toggleMute);
+    callEndBtn.addEventListener("click", endCallRemoteAndLocal);
 
     document.getElementById("registerForm").addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1815,7 +2203,13 @@ function renderHtml() {
     document.getElementById("logoutBtn").addEventListener("click", logout);
 
     document.getElementById("addFriendBtn").addEventListener("click", async () => {
-      const targetCode = prompt("Zadej 8místný kód uživatele:");
+      const targetCode = await askText({
+        title: "Přidat přítele",
+        label: "Zadej 8místný kód uživatele",
+        name: "targetCode",
+        placeholder: "Např. AB12CD34",
+        submitText: "Odeslat žádost"
+      });
       if (!targetCode) return;
       try {
         await api("/api/friends/request", {
@@ -1824,18 +2218,30 @@ function renderHtml() {
           targetCode
         });
         await syncNow();
+        notify("Žádost odeslána.");
       } catch (err) {
-        alert(err.message);
+        notify(err.message, "error");
       }
     });
 
     document.getElementById("newGroupBtn").addEventListener("click", async () => {
-      const name = prompt("Název nové skupiny:");
-      if (!name) return;
-      const inviteCodesRaw = prompt("Kódy přátel pro pozvánku (oddělené čárkou, volitelné):", "");
-      const inviteCodes = inviteCodesRaw
-        ? inviteCodesRaw.split(",").map((x) => x.trim()).filter(Boolean)
-        : [];
+      const values = await askForm({
+        title: "Nová skupina",
+        submitText: "Vytvořit",
+        bodyHtml:
+          '<label class="muted">Název skupiny</label><input name="name" placeholder="Název skupiny" />' +
+          '<label class="muted">Kódy přátel (oddělené čárkou, volitelné)</label><input name="inviteCodes" placeholder="AB12CD34, EF56GH78" />'
+      });
+      if (!values) return;
+      const name = (values.name || "").trim();
+      const inviteCodes = (values.inviteCodes || "")
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean);
+      if (!name) {
+        notify("Název skupiny je povinný.", "error");
+        return;
+      }
       try {
         const data = await api("/api/groups/create", {
           username: state.username,
@@ -1845,15 +2251,22 @@ function renderHtml() {
         });
         state.activeChatId = data.chatId;
         await syncNow();
+        notify("Skupina vytvořena.");
       } catch (err) {
-        alert(err.message);
+        notify(err.message, "error");
       }
     });
 
     document.getElementById("inviteBtn").addEventListener("click", async () => {
       const chat = currentChat();
       if (!chat || chat.type !== "group") return;
-      const targetCode = prompt("Kód přítele pro pozvání do skupiny:");
+      const targetCode = await askText({
+        title: "Pozvat do skupiny",
+        label: "Kód přítele",
+        name: "targetCode",
+        placeholder: "AB12CD34",
+        submitText: "Pozvat"
+      });
       if (!targetCode) return;
       try {
         await api("/api/groups/invite", {
@@ -1863,15 +2276,20 @@ function renderHtml() {
           targetCode
         });
         await syncNow();
+        notify("Pozvánka odeslána.");
       } catch (err) {
-        alert(err.message);
+        notify(err.message, "error");
       }
     });
 
     document.getElementById("deleteGroupBtn").addEventListener("click", async () => {
       const chat = currentChat();
       if (!chat || chat.type !== "group") return;
-      const ok = confirm("Opravdu smazat skupinu?");
+      const ok = await askConfirm({
+        title: "Smazat skupinu",
+        message: "Opravdu smazat skupinu? Tato akce je nevratná.",
+        submitText: "Smazat"
+      });
       if (!ok) return;
       try {
         await api("/api/groups/delete", {
@@ -1881,13 +2299,20 @@ function renderHtml() {
         });
         state.activeChatId = null;
         await syncNow();
+        notify("Skupina smazána.");
       } catch (err) {
-        alert(err.message);
+        notify(err.message, "error");
       }
     });
 
     document.getElementById("setAvatarBtn").addEventListener("click", async () => {
-      const next = prompt("URL profilového obrázku (https://...):", state.me && state.me.avatarUrl ? state.me.avatarUrl : "");
+      const next = await askText({
+        title: "Profilová fotka",
+        label: "URL obrázku (https://... nebo data:image)",
+        name: "avatarUrl",
+        value: state.me && state.me.avatarUrl ? state.me.avatarUrl : "",
+        submitText: "Uložit"
+      });
       if (next === null) return;
       try {
         await api("/api/profile", {
@@ -1896,30 +2321,42 @@ function renderHtml() {
           avatarUrl: next
         });
         await syncNow();
+        notify("Profil aktualizován.");
       } catch (err) {
-        alert(err.message);
+        notify(err.message, "error");
       }
     });
 
     document.getElementById("deleteAccountBtn").addEventListener("click", async () => {
-      const ok = confirm("Chceš zahájit mazání účtu? Přijde potvrzovací kód na e-mail.");
+      const ok = await askConfirm({
+        title: "Smazání účtu",
+        message: "Poslat e-mail s potvrzovacím kódem pro smazání účtu?",
+        submitText: "Poslat kód"
+      });
       if (!ok) return;
       try {
         await api("/api/account/delete/request", {
           username: state.username,
           token: state.token
         });
-        const code = prompt("Zadej kód z e-mailu pro finální smazání účtu:");
+        const code = await askText({
+          title: "Potvrzení smazání",
+          label: "Zadej 6místný kód z e-mailu",
+          name: "code",
+          placeholder: "123456",
+          submitText: "Smazat účet",
+          danger: true
+        });
         if (!code) return;
         await api("/api/account/delete/confirm", {
           username: state.username,
           token: state.token,
           code
         });
-        alert("Účet smazán.");
+        notify("Účet byl smazán.");
         logout();
       } catch (err) {
-        alert(err.message);
+        notify(err.message, "error");
       }
     });
 
@@ -1927,7 +2364,7 @@ function renderHtml() {
       e.preventDefault();
       const chat = currentChat();
       if (!chat) {
-        alert("Vyber chat.");
+        notify("Vyber chat.", "error");
         return;
       }
       const input = document.getElementById("messageInput");
@@ -1943,15 +2380,14 @@ function renderHtml() {
         input.value = "";
         await syncNow();
       } catch (err) {
-        alert(err.message);
+        notify(err.message, "error");
       }
     });
 
     document.getElementById("callBtn").addEventListener("click", startCall);
-    document.getElementById("hangupBtn").addEventListener("click", hangup);
 
     window.addEventListener("beforeunload", () => {
-      if (state.call) {
+      if (state.call && state.call.stream) {
         try { state.call.stream.getTracks().forEach((t) => t.stop()); } catch {}
       }
     });
