@@ -847,6 +847,7 @@ async function handleCallSignal(request, env) {
   const allowedTypes = new Set([
     "call-invite",
     "call-join-request",
+    "call-leave",
     "webrtc-offer",
     "webrtc-answer",
     "webrtc-ice",
@@ -1221,6 +1222,11 @@ function renderHtml() {
       gap: 4px;
     }
     .chat-item.active { border-color: var(--accent); }
+    .chat-item:hover {
+      border-color: #3a5663;
+      transform: translateY(-1px);
+      transition: all 0.15s ease;
+    }
     .friend-row {
       display: flex;
       align-items: center;
@@ -1247,7 +1253,7 @@ function renderHtml() {
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      background: #18252b;
+      background: linear-gradient(180deg, #1d2b32 0%, #18252b 100%);
     }
     .messages {
       overflow: auto;
@@ -1341,7 +1347,7 @@ function renderHtml() {
       right: 14px;
       bottom: 14px;
       z-index: 30;
-      width: min(360px, calc(100vw - 28px));
+      width: min(390px, calc(100vw - 28px));
       background: #162227;
       border: 1px solid #2d424d;
       border-radius: 12px;
@@ -1357,6 +1363,35 @@ function renderHtml() {
       gap: 8px;
       justify-content: flex-end;
       flex-wrap: wrap;
+    }
+    .call-participants {
+      background: #0f191d;
+      border: 1px solid #2c3f49;
+      border-radius: 10px;
+      padding: 8px;
+      display: grid;
+      gap: 6px;
+      max-height: 170px;
+      overflow: auto;
+    }
+    .call-participant {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 13px;
+      gap: 10px;
+    }
+    .call-state {
+      font-size: 11px;
+      color: var(--muted);
+      background: #21323a;
+      border-radius: 999px;
+      padding: 2px 8px;
+      text-transform: uppercase;
+    }
+    .call-state.connected {
+      color: #b4ffd8;
+      background: #1d4d3a;
     }
     #remoteAudio, #localAudio { display: none; }
   </style>
@@ -1460,6 +1495,7 @@ function renderHtml() {
   <div id="callWindow" class="call-window hidden">
     <div class="call-window-title" id="callWindowTitle">Hovor</div>
     <div class="call-window-status" id="callWindowStatus"></div>
+    <div id="callParticipants" class="call-participants hidden"></div>
     <div class="call-window-actions">
       <button id="callAcceptBtn" class="small-btn hidden">Připojit se</button>
       <button id="callDeclineBtn" class="small-btn danger hidden">Odmítnout</button>
@@ -1480,6 +1516,7 @@ function renderHtml() {
     const callWindow = document.getElementById("callWindow");
     const callWindowTitle = document.getElementById("callWindowTitle");
     const callWindowStatus = document.getElementById("callWindowStatus");
+    const callParticipants = document.getElementById("callParticipants");
     const callAcceptBtn = document.getElementById("callAcceptBtn");
     const callDeclineBtn = document.getElementById("callDeclineBtn");
     const callMuteBtn = document.getElementById("callMuteBtn");
@@ -1638,9 +1675,29 @@ function renderHtml() {
       }
     }
 
+    function renderCallParticipants(items) {
+      if (!items || items.length === 0) {
+        callParticipants.classList.add("hidden");
+        callParticipants.innerHTML = "";
+        return;
+      }
+      callParticipants.classList.remove("hidden");
+      callParticipants.innerHTML = "";
+      items.forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "call-participant";
+        const stateClass = item.state === "connected" ? "connected" : "";
+        row.innerHTML =
+          '<div>' + escapeHtml(item.name) + '</div>' +
+          '<div class="call-state ' + stateClass + '">' + escapeHtml(item.stateLabel) + "</div>";
+        callParticipants.appendChild(row);
+      });
+    }
+
     function setCallWindowState(config) {
       if (!config) {
         callWindow.classList.add("hidden");
+        callParticipants.classList.add("hidden");
         return;
       }
       callWindow.classList.remove("hidden");
@@ -1653,6 +1710,7 @@ function renderHtml() {
       if (config.muted !== undefined) {
         callMuteBtn.textContent = config.muted ? "Zapnout mikrofon" : "Vypnout mikrofon";
       }
+      renderCallParticipants(config.participants || []);
     }
 
     function renderCallWindow() {
@@ -1666,7 +1724,8 @@ function renderHtml() {
           showAccept: true,
           showDecline: true,
           showMute: false,
-          showEnd: false
+          showEnd: false,
+          participants: []
         });
         return;
       }
@@ -1674,17 +1733,32 @@ function renderHtml() {
         setCallWindowState(null);
         return;
       }
-      const isConnected = Object.keys(state.call.peers).some((u) => state.call.peers[u].connected);
+      const peerEntries = Object.entries(state.call.peers);
+      const connectedCount = peerEntries.filter(([, peer]) => peer.connected).length;
+      const isConnected = connectedCount > 0;
+      const participants = [
+        {
+          name: state.me ? state.me.username + " (ty)" : "Ty",
+          state: "connected",
+          stateLabel: state.call.muted ? "ztlumeno" : "online"
+        },
+        ...peerEntries.map(([username, peer]) => ({
+          name: username,
+          state: peer.connected ? "connected" : "connecting",
+          stateLabel: peer.connected ? "připojen" : (peer.connectionState || "připojování")
+        }))
+      ];
       setCallWindowState({
         title: state.call.isGroup ? "Skupinový hovor" : "Hovor",
         status: isConnected
-          ? "Hovor probíhá"
+          ? ("Hovor probíhá • připojeno: " + connectedCount)
           : (state.call.host ? "Volání..." : "Připojování..."),
         showAccept: false,
         showDecline: false,
         showMute: true,
         showEnd: true,
-        muted: !!state.call.muted
+        muted: !!state.call.muted,
+        participants
       });
     }
 
@@ -1895,7 +1969,7 @@ function renderHtml() {
       const pc = new RTCPeerConnection({
         iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
       });
-      state.call.peers[peerUsername] = { pc, connected: false };
+      state.call.peers[peerUsername] = { pc, connected: false, connectionState: "connecting" };
       pc.ontrack = (event) => {
         if (event.streams && event.streams[0]) {
           remoteAudio.srcObject = event.streams[0];
@@ -1913,6 +1987,7 @@ function renderHtml() {
       pc.onconnectionstatechange = () => {
         const item = state.call && state.call.peers[peerUsername];
         if (!item) return;
+        item.connectionState = pc.connectionState || "connecting";
         item.connected = pc.connectionState === "connected";
         if (pc.connectionState === "failed" || pc.connectionState === "closed" || pc.connectionState === "disconnected") {
           delete state.call.peers[peerUsername];
@@ -2059,6 +2134,16 @@ function renderHtml() {
           } catch (err) {
             notify("Nelze připojit " + signal.fromUser + ": " + err.message, "error");
           }
+        } else if (signal.type === "call-leave") {
+          if (!state.call || !state.call.isGroup) continue;
+          if (state.call.callToken !== token) continue;
+          const peer = state.call.peers[signal.fromUser];
+          if (peer) {
+            try { peer.pc.close(); } catch {}
+            delete state.call.peers[signal.fromUser];
+            renderCallWindow();
+          }
+          notify(signal.fromUser + " opustil hovor.");
         } else if (signal.type === "webrtc-offer") {
           if (!state.call || state.call.callToken !== token) {
             if (state.pendingInvite && state.pendingInvite.callToken === token) {
@@ -2118,8 +2203,18 @@ function renderHtml() {
       }
       if (!state.call) return;
       try {
-        const toUser = state.call.isGroup ? null : Object.keys(state.call.peers)[0] || state.call.hostUser || null;
-        await sendSignal(state.call.chatId, toUser, "call-end", { callToken: state.call.callToken });
+        if (state.call.isGroup) {
+          if (state.call.host) {
+            await sendSignal(state.call.chatId, null, "call-end", { callToken: state.call.callToken });
+          } else {
+            await sendSignal(state.call.chatId, state.call.hostUser || null, "call-leave", {
+              callToken: state.call.callToken
+            });
+          }
+        } else {
+          const toUser = Object.keys(state.call.peers)[0] || state.call.hostUser || null;
+          await sendSignal(state.call.chatId, toUser, "call-end", { callToken: state.call.callToken });
+        }
       } catch {}
       endCallLocal();
     }
