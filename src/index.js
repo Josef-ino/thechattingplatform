@@ -40,6 +40,9 @@ export default {
       if (url.pathname === "/api/groups/invite" && request.method === "POST") {
         return withCors(await handleInviteToGroup(request, env));
       }
+      if (url.pathname === "/api/groups/role" && request.method === "POST") {
+        return withCors(await handleUpdateGroupRole(request, env));
+      }
       if (url.pathname === "/api/groups/delete" && request.method === "POST") {
         return withCors(await handleDeleteGroup(request, env));
       }
@@ -300,7 +303,7 @@ async function handleSync(request, env) {
       .all(),
     env.DB.prepare(
       `
-      SELECT c.id, c.type, c.name, c.created_by, c.created_at
+      SELECT c.id, c.type, c.name, c.created_by, c.created_at, cm.role AS my_role
       FROM chats c
       JOIN chat_members cm ON cm.chat_id = c.id
       WHERE cm.username = ?
@@ -364,6 +367,7 @@ async function handleSync(request, env) {
         title: raw.name || "Skupina",
         createdBy: raw.created_by,
         isOwner: raw.created_by === user.username,
+        myRole: raw.my_role || "member",
       });
     }
   }
@@ -388,7 +392,7 @@ async function handleSync(request, env) {
           .first(),
         env.DB.prepare(
           `
-          SELECT u.username, u.user_code, u.avatar_url, u.last_seen
+          SELECT u.username, u.user_code, u.avatar_url, u.last_seen, cm.role
           FROM chat_members cm
           JOIN users u ON u.username = cm.username
           WHERE cm.chat_id = ?
@@ -408,11 +412,14 @@ async function handleSync(request, env) {
             : (membersRs.results || []).find((m) => m.username !== user.username)?.username ||
               "Soukromý chat",
         isOwner: chatRs.created_by === user.username,
+        myRole:
+          (membersRs.results || []).find((m) => m.username === user.username)?.role || "member",
         members: (membersRs.results || []).map((m) => ({
           username: m.username,
           userCode: m.user_code,
           avatarUrl: m.avatar_url || "",
           online: Number(m.last_seen || 0) > now - 10000,
+          role: m.role || "member",
         })),
       };
     }
@@ -660,12 +667,15 @@ async function handleInviteToGroup(request, env) {
   }
 
   const meMember = await env.DB.prepare(
-    "SELECT 1 FROM chat_members WHERE chat_id = ? AND username = ? LIMIT 1"
+    "SELECT role FROM chat_members WHERE chat_id = ? AND username = ? LIMIT 1"
   )
     .bind(chatId, user.username)
     .first();
   if (!meMember) {
     return json({ error: "Nejsi členem této skupiny." }, 403);
+  }
+  if (!["owner", "admin"].includes(String(meMember.role || ""))) {
+    return json({ error: "Pozvánky mohou odesílat jen owner/admin." }, 403);
   }
 
   const target = await env.DB.prepare("SELECT username FROM users WHERE user_code = ?")
@@ -682,6 +692,51 @@ async function handleInviteToGroup(request, env) {
     "INSERT OR IGNORE INTO chat_members (chat_id, username, role, joined_at) VALUES (?, ?, 'member', ?)"
   )
     .bind(chatId, target.username, nowMs())
+    .run();
+
+  return json({ ok: true });
+}
+
+async function handleUpdateGroupRole(request, env) {
+  const body = await readJson(request);
+  let user;
+  try {
+    user = await requireAuth(body, env);
+  } catch (error) {
+    return json({ error: error.message }, 401);
+  }
+
+  const chatId = Number(body.chatId);
+  const targetUsername = normalizeUsername(body.targetUsername);
+  const role = body.role === "admin" ? "admin" : body.role === "member" ? "member" : "";
+  if (!Number.isInteger(chatId) || chatId <= 0 || !targetUsername || !role) {
+    return json({ error: "Neplatná data role." }, 400);
+  }
+
+  const chat = await env.DB.prepare("SELECT id, type, created_by FROM chats WHERE id = ?")
+    .bind(chatId)
+    .first();
+  if (!chat || chat.type !== "group") {
+    return json({ error: "Skupina neexistuje." }, 404);
+  }
+  if (chat.created_by !== user.username) {
+    return json({ error: "Role může měnit jen owner." }, 403);
+  }
+  if (targetUsername === chat.created_by) {
+    return json({ error: "Owner role nelze měnit." }, 400);
+  }
+
+  const targetMember = await env.DB.prepare(
+    "SELECT 1 FROM chat_members WHERE chat_id = ? AND username = ? LIMIT 1"
+  )
+    .bind(chatId, targetUsername)
+    .first();
+  if (!targetMember) {
+    return json({ error: "Uživatel není členem skupiny." }, 404);
+  }
+
+  await env.DB.prepare("UPDATE chat_members SET role = ? WHERE chat_id = ? AND username = ?")
+    .bind(role, chatId, targetUsername)
     .run();
 
   return json({ ok: true });
@@ -848,6 +903,9 @@ async function handleCallSignal(request, env) {
     "call-invite",
     "call-join-request",
     "call-leave",
+    "jitsi-start",
+    "jitsi-join",
+    "jitsi-leave",
     "webrtc-offer",
     "webrtc-answer",
     "webrtc-ice",
@@ -999,7 +1057,7 @@ async function verifyToken(token, username, secret) {
     return false;
   }
   const expected = await hmacHex(`${tokenUsername}.${issuedAtRaw}`, secret);
-  return expected === signature;
+  return timingSafeEqualHex(expected, signature);
 }
 
 async function hmacHex(value, secret) {
@@ -1075,6 +1133,20 @@ function randomHex(bytes) {
 
 function bytesToHex(bytes) {
   return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function timingSafeEqualHex(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") {
+    return false;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
 }
 
 function safeJsonParse(raw) {
@@ -1348,6 +1420,7 @@ function renderHtml() {
       bottom: 14px;
       z-index: 30;
       width: min(390px, calc(100vw - 28px));
+      max-height: calc(100vh - 28px);
       background: #162227;
       border: 1px solid #2d424d;
       border-radius: 12px;
@@ -1355,6 +1428,7 @@ function renderHtml() {
       display: grid;
       gap: 10px;
       box-shadow: 0 12px 30px rgba(0,0,0,0.35);
+      overflow: auto;
     }
     .call-window-title { font-weight: 700; }
     .call-window-status { font-size: 13px; color: var(--muted); }
@@ -1462,8 +1536,9 @@ function renderHtml() {
         </div>
         <div style="display:flex; gap:8px;">
           <button id="inviteBtn" class="small-btn hidden">Pozvat</button>
+          <button id="manageRoleBtn" class="small-btn hidden">Role</button>
           <button id="deleteGroupBtn" class="small-btn danger hidden">Smazat skupinu</button>
-          <button id="callBtn" class="small-btn call-btn">Volat</button>
+          <button id="callBtn" class="small-btn call-btn">📞</button>
         </div>
       </div>
       <div id="messages" class="messages"></div>
@@ -1473,9 +1548,6 @@ function renderHtml() {
       </form>
     </main>
   </div>
-
-  <audio id="remoteAudio" autoplay></audio>
-  <audio id="localAudio" autoplay muted></audio>
 
   <div id="modalLayer" class="modal-layer hidden">
     <div class="modal-card">
@@ -1495,14 +1567,16 @@ function renderHtml() {
   <div id="callWindow" class="call-window hidden">
     <div class="call-window-title" id="callWindowTitle">Hovor</div>
     <div class="call-window-status" id="callWindowStatus"></div>
+    <div id="jitsiContainer" style="width:100%; min-height:300px; border-radius:10px; overflow:hidden; background:#0f191d;" class="hidden"></div>
     <div id="callParticipants" class="call-participants hidden"></div>
     <div class="call-window-actions">
       <button id="callAcceptBtn" class="small-btn hidden">Připojit se</button>
-      <button id="callDeclineBtn" class="small-btn danger hidden">Odmítnout</button>
+      <button id="callDeclineBtn" class="small-btn danger hidden">Zamítnout</button>
       <button id="callMuteBtn" class="small-btn hidden">Ztlumit mikrofon</button>
       <button id="callEndBtn" class="small-btn danger hidden">Ukončit hovor</button>
     </div>
   </div>
+  <script src="https://meet.jit.si/external_api.js"></script>
 
   <script>
     const authView = document.getElementById("authView");
@@ -1511,12 +1585,11 @@ function renderHtml() {
     const messagesEl = document.getElementById("messages");
     const chatListEl = document.getElementById("chatList");
     const requestsListEl = document.getElementById("requestsList");
-    const remoteAudio = document.getElementById("remoteAudio");
-    const localAudio = document.getElementById("localAudio");
     const callWindow = document.getElementById("callWindow");
     const callWindowTitle = document.getElementById("callWindowTitle");
     const callWindowStatus = document.getElementById("callWindowStatus");
     const callParticipants = document.getElementById("callParticipants");
+    const jitsiContainer = document.getElementById("jitsiContainer");
     const callAcceptBtn = document.getElementById("callAcceptBtn");
     const callDeclineBtn = document.getElementById("callDeclineBtn");
     const callMuteBtn = document.getElementById("callMuteBtn");
@@ -1698,6 +1771,7 @@ function renderHtml() {
       if (!config) {
         callWindow.classList.add("hidden");
         callParticipants.classList.add("hidden");
+        jitsiContainer.classList.add("hidden");
         return;
       }
       callWindow.classList.remove("hidden");
@@ -1707,6 +1781,7 @@ function renderHtml() {
       callDeclineBtn.classList.toggle("hidden", !config.showDecline);
       callMuteBtn.classList.toggle("hidden", !config.showMute);
       callEndBtn.classList.toggle("hidden", !config.showEnd);
+      jitsiContainer.classList.toggle("hidden", !config.showJitsi);
       if (config.muted !== undefined) {
         callMuteBtn.textContent = config.muted ? "Zapnout mikrofon" : "Vypnout mikrofon";
       }
@@ -1725,6 +1800,7 @@ function renderHtml() {
           showDecline: true,
           showMute: false,
           showEnd: false,
+          showJitsi: false,
           participants: []
         });
         return;
@@ -1733,32 +1809,28 @@ function renderHtml() {
         setCallWindowState(null);
         return;
       }
-      const peerEntries = Object.entries(state.call.peers);
-      const connectedCount = peerEntries.filter(([, peer]) => peer.connected).length;
+      const participants = Object.values(state.call.participants || {}).sort((a, b) =>
+        a.username.localeCompare(b.username)
+      );
+      const connectedCount = participants.filter((p) => p.state === "connected").length;
       const isConnected = connectedCount > 0;
-      const participants = [
-        {
-          name: state.me ? state.me.username + " (ty)" : "Ty",
-          state: "connected",
-          stateLabel: state.call.muted ? "ztlumeno" : "online"
-        },
-        ...peerEntries.map(([username, peer]) => ({
-          name: username,
-          state: peer.connected ? "connected" : "connecting",
-          stateLabel: peer.connected ? "připojen" : (peer.connectionState || "připojování")
-        }))
-      ];
       setCallWindowState({
         title: state.call.isGroup ? "Skupinový hovor" : "Hovor",
         status: isConnected
           ? ("Hovor probíhá • připojeno: " + connectedCount)
-          : (state.call.host ? "Volání..." : "Připojování..."),
+          : "Připojování...",
         showAccept: false,
         showDecline: false,
         showMute: true,
         showEnd: true,
+        showJitsi: true,
         muted: !!state.call.muted,
-        participants
+        participants: participants.map((p) => ({
+          name: p.username === state.username ? p.username + " (ty)" : p.username,
+          state: p.state === "connected" ? "connected" : "connecting",
+          stateLabel:
+            p.state === "connected" ? "připojen" : p.state === "invited" ? "pozván" : "odpojen"
+        }))
       });
     }
 
@@ -1896,13 +1968,18 @@ function renderHtml() {
         : "";
 
       const inviteBtn = document.getElementById("inviteBtn");
+      const manageRoleBtn = document.getElementById("manageRoleBtn");
       const deleteGroupBtn = document.getElementById("deleteGroupBtn");
       inviteBtn.classList.toggle("hidden", !(active && active.type === "group"));
+      manageRoleBtn.classList.toggle("hidden", !(active && active.type === "group" && active.isOwner));
       deleteGroupBtn.classList.toggle("hidden", !(active && active.type === "group" && active.isOwner));
 
       if (activeChatInfo && activeChatInfo.type === "group") {
-        const memberNames = (activeChatInfo.members || []).map((m) => m.username).join(", ");
-        document.getElementById("chatSubtitle").textContent = "Skupina • " + memberNames;
+        const memberNames = (activeChatInfo.members || [])
+          .map((m) => m.username + (m.role === "owner" ? " (owner)" : m.role === "admin" ? " (admin)" : ""))
+          .join(", ");
+        document.getElementById("chatSubtitle").textContent =
+          "Skupina • tvoje role: " + (activeChatInfo.myRole || "member") + " • " + memberNames;
       }
     }
 
@@ -1939,70 +2016,69 @@ function renderHtml() {
       location.reload();
     }
 
-    function newCallState({ chatId, callToken, isGroup, host, hostUser }) {
+    function newCallState({ chatId, callToken, isGroup, host, hostUser, roomName }) {
       return {
         chatId,
         callToken,
         isGroup,
         host,
         hostUser,
-        stream: null,
         muted: false,
-        peers: {}
-      };
-    }
-
-    async function ensureLocalStream() {
-      if (!state.call) throw new Error("Chybí call state.");
-      if (state.call.stream) return state.call.stream;
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      state.call.stream = stream;
-      localAudio.srcObject = stream;
-      return stream;
-    }
-
-    async function ensurePeer(peerUsername) {
-      if (!state.call) throw new Error("Chybí call state.");
-      if (state.call.peers[peerUsername]) {
-        return state.call.peers[peerUsername].pc;
-      }
-      const pc = new RTCPeerConnection({
-        iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
-      });
-      state.call.peers[peerUsername] = { pc, connected: false, connectionState: "connecting" };
-      pc.ontrack = (event) => {
-        if (event.streams && event.streams[0]) {
-          remoteAudio.srcObject = event.streams[0];
+        roomName,
+        api: null,
+        participants: {
+          [state.username]: { username: state.username, state: "connected" }
         }
       };
-      pc.onicecandidate = async (event) => {
-        if (!event.candidate || !state.call) return;
+    }
+
+    function randomRoomName(chatId) {
+      const rnd = crypto.randomUUID().replaceAll("-", "");
+      return "thechattingplatform-" + chatId + "-" + rnd.slice(0, 18);
+    }
+
+    function mountJitsi(roomName) {
+      if (!state.call) return;
+      if (state.call.api) return;
+      if (!window.JitsiMeetExternalAPI) {
+        throw new Error("Jitsi API není načtená.");
+      }
+      jitsiContainer.innerHTML = "";
+      state.call.api = new window.JitsiMeetExternalAPI("meet.jit.si", {
+        roomName,
+        parentNode: jitsiContainer,
+        width: "100%",
+        height: 360,
+        userInfo: { displayName: state.username },
+        configOverwrite: {
+          startWithAudioMuted: false,
+          prejoinPageEnabled: false
+        },
+        interfaceConfigOverwrite: {
+          SHOW_JITSI_WATERMARK: false
+        }
+      });
+      state.call.api.addListener("videoConferenceJoined", async () => {
+        if (!state.call) return;
+        state.call.participants[state.username] = { username: state.username, state: "connected" };
+        renderCallWindow();
         try {
-          await sendSignal(state.call.chatId, peerUsername, "webrtc-ice", {
+          await sendSignal(state.call.chatId, null, "jitsi-join", {
             callToken: state.call.callToken,
-            candidate: event.candidate
+            roomName: state.call.roomName
           });
         } catch {}
-      };
-      pc.onconnectionstatechange = () => {
-        const item = state.call && state.call.peers[peerUsername];
-        if (!item) return;
-        item.connectionState = pc.connectionState || "connecting";
-        item.connected = pc.connectionState === "connected";
-        if (pc.connectionState === "failed" || pc.connectionState === "closed" || pc.connectionState === "disconnected") {
-          delete state.call.peers[peerUsername];
-          if (state.call && Object.keys(state.call.peers).length === 0 && !state.pendingInvite) {
-            endCallLocal();
-          } else {
-            renderCallWindow();
-          }
-        } else {
-          renderCallWindow();
+      });
+      state.call.api.addListener("readyToClose", () => {
+        if (state.call) {
+          endCallRemoteAndLocal();
         }
-      };
-      const stream = await ensureLocalStream();
-      stream.getTracks().forEach((t) => pc.addTrack(t, stream));
-      return pc;
+      });
+      state.call.api.addListener("audioMuteStatusChanged", (event) => {
+        if (!state.call) return;
+        state.call.muted = !!event.muted;
+        renderCallWindow();
+      });
     }
 
     async function sendSignal(chatId, toUsername, type, payload) {
@@ -2013,17 +2089,6 @@ function renderHtml() {
         toUsername: toUsername || null,
         type,
         payload
-      });
-    }
-
-    async function sendOfferTo(peerUsername) {
-      const pc = await ensurePeer(peerUsername);
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      await sendSignal(state.call.chatId, peerUsername, "webrtc-offer", {
-        callToken: state.call.callToken,
-        sdp: offer.sdp,
-        type: offer.type
       });
     }
 
@@ -2040,27 +2105,23 @@ function renderHtml() {
       try {
         const isGroup = chat.type === "group";
         const callToken = crypto.randomUUID();
+        const roomName = randomRoomName(chat.id);
         state.call = newCallState({
           chatId: chat.id,
           callToken,
           isGroup,
           host: true,
-          hostUser: state.username
+          hostUser: state.username,
+          roomName
         });
-        await ensureLocalStream();
-        if (isGroup) {
-          await sendSignal(chat.id, null, "call-invite", {
-            callToken,
-            group: true,
-            host: state.username
-          });
-          notify("Skupinový hovor spuštěn. Čekám na připojení.");
-        } else {
-          const peer = chat.peer ? chat.peer.username : null;
-          if (!peer) throw new Error("Nelze určit protistranu.");
-          await sendSignal(chat.id, peer, "call-invite", { callToken, group: false, host: state.username });
-          await sendOfferTo(peer);
-        }
+        mountJitsi(roomName);
+        await sendSignal(chat.id, null, "jitsi-start", {
+          callToken,
+          roomName,
+          group: isGroup,
+          host: state.username
+        });
+        notify(isGroup ? "Skupinový hovor spuštěn." : "Hovor spuštěn.");
         renderCallWindow();
       } catch (err) {
         endCallLocal();
@@ -2078,22 +2139,14 @@ function renderHtml() {
           callToken: inv.callToken,
           isGroup: inv.group,
           host: false,
-          hostUser: inv.fromUser
+          hostUser: inv.fromUser,
+          roomName: inv.roomName
         });
-        await ensureLocalStream();
-        if (inv.group) {
-          await sendSignal(inv.chatId, inv.fromUser, "call-join-request", { callToken: inv.callToken });
-        } else if (inv.offer) {
-          const pc = await ensurePeer(inv.offer.fromUser);
-          await pc.setRemoteDescription({ type: inv.offer.payload.type || "offer", sdp: inv.offer.payload.sdp });
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          await sendSignal(inv.chatId, inv.offer.fromUser, "webrtc-answer", {
-            callToken: inv.callToken,
-            sdp: answer.sdp,
-            type: answer.type
-          });
-        }
+        mountJitsi(inv.roomName);
+        await sendSignal(inv.chatId, null, "jitsi-join", {
+          callToken: inv.callToken,
+          roomName: inv.roomName
+        });
         renderCallWindow();
       } catch (err) {
         state.pendingInvite = null;
@@ -2117,61 +2170,32 @@ function renderHtml() {
         const payload = signal.payload || {};
         const token = payload.callToken || "";
 
-        if (signal.type === "call-invite") {
+        if (signal.type === "jitsi-start") {
           if (state.call || state.pendingInvite) continue;
           state.pendingInvite = {
             chatId: signal.chatId,
             fromUser: signal.fromUser,
             callToken: token,
-            group: !!payload.group
+            group: !!payload.group,
+            roomName: payload.roomName || ""
           };
           renderCallWindow();
-        } else if (signal.type === "call-join-request") {
-          if (!state.call || !state.call.host || !state.call.isGroup) continue;
-          if (state.call.callToken !== token) continue;
-          try {
-            await sendOfferTo(signal.fromUser);
-          } catch (err) {
-            notify("Nelze připojit " + signal.fromUser + ": " + err.message, "error");
-          }
-        } else if (signal.type === "call-leave") {
-          if (!state.call || !state.call.isGroup) continue;
-          if (state.call.callToken !== token) continue;
-          const peer = state.call.peers[signal.fromUser];
-          if (peer) {
-            try { peer.pc.close(); } catch {}
-            delete state.call.peers[signal.fromUser];
+        } else if (signal.type === "jitsi-join") {
+          if (!state.call || state.call.callToken !== token) continue;
+          state.call.participants[signal.fromUser] = {
+            username: signal.fromUser,
+            state: "connected"
+          };
+          renderCallWindow();
+        } else if (signal.type === "jitsi-leave") {
+          if (!state.call || state.call.callToken !== token) continue;
+          if (signal.fromUser !== state.username) {
+            state.call.participants[signal.fromUser] = {
+              username: signal.fromUser,
+              state: "left"
+            };
             renderCallWindow();
-          }
-          notify(signal.fromUser + " opustil hovor.");
-        } else if (signal.type === "webrtc-offer") {
-          if (!state.call || state.call.callToken !== token) {
-            if (state.pendingInvite && state.pendingInvite.callToken === token) {
-              state.pendingInvite.offer = { fromUser: signal.fromUser, payload };
-            }
-            continue;
-          }
-          const pc = await ensurePeer(signal.fromUser);
-          await pc.setRemoteDescription({ type: payload.type || "offer", sdp: payload.sdp });
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          await sendSignal(signal.chatId, signal.fromUser, "webrtc-answer", {
-            callToken: token,
-            sdp: answer.sdp,
-            type: answer.type
-          });
-        } else if (signal.type === "webrtc-answer") {
-          if (!state.call || state.call.callToken !== token) continue;
-          const peer = state.call.peers[signal.fromUser];
-          if (!peer) continue;
-          await peer.pc.setRemoteDescription({ type: payload.type || "answer", sdp: payload.sdp });
-        } else if (signal.type === "webrtc-ice") {
-          if (!state.call || state.call.callToken !== token) continue;
-          const pc = await ensurePeer(signal.fromUser);
-          if (payload.candidate) {
-            try {
-              await pc.addIceCandidate(payload.candidate);
-            } catch {}
+            notify(signal.fromUser + " opustil hovor.");
           }
         } else if (signal.type === "call-end") {
           if (state.pendingInvite && state.pendingInvite.callToken === token) {
@@ -2188,11 +2212,9 @@ function renderHtml() {
     }
 
     function toggleMute() {
-      if (!state.call || !state.call.stream) return;
+      if (!state.call || !state.call.api) return;
+      state.call.api.executeCommand("toggleAudio");
       state.call.muted = !state.call.muted;
-      state.call.stream.getAudioTracks().forEach((t) => {
-        t.enabled = !state.call.muted;
-      });
       renderCallWindow();
     }
 
@@ -2203,17 +2225,13 @@ function renderHtml() {
       }
       if (!state.call) return;
       try {
-        if (state.call.isGroup) {
-          if (state.call.host) {
-            await sendSignal(state.call.chatId, null, "call-end", { callToken: state.call.callToken });
-          } else {
-            await sendSignal(state.call.chatId, state.call.hostUser || null, "call-leave", {
-              callToken: state.call.callToken
-            });
-          }
+        if (state.call.host) {
+          await sendSignal(state.call.chatId, null, "call-end", { callToken: state.call.callToken });
         } else {
-          const toUser = Object.keys(state.call.peers)[0] || state.call.hostUser || null;
-          await sendSignal(state.call.chatId, toUser, "call-end", { callToken: state.call.callToken });
+          await sendSignal(state.call.chatId, null, "jitsi-leave", {
+            callToken: state.call.callToken,
+            roomName: state.call.roomName
+          });
         }
       } catch {}
       endCallLocal();
@@ -2221,17 +2239,9 @@ function renderHtml() {
 
     function endCallLocal() {
       if (state.call) {
-        Object.values(state.call.peers).forEach((peer) => {
-          try { peer.pc.close(); } catch {}
-        });
-        try {
-          if (state.call.stream) {
-            state.call.stream.getTracks().forEach((t) => t.stop());
-          }
-        } catch {}
+        try { state.call.api && state.call.api.dispose(); } catch {}
       }
-      remoteAudio.srcObject = null;
-      localAudio.srcObject = null;
+      jitsiContainer.innerHTML = "";
       state.call = null;
       state.pendingInvite = null;
       renderCallWindow();
@@ -2377,6 +2387,38 @@ function renderHtml() {
       }
     });
 
+    document.getElementById("manageRoleBtn").addEventListener("click", async () => {
+      const chat = currentChat();
+      if (!chat || chat.type !== "group") return;
+      const values = await askForm({
+        title: "Správa role",
+        submitText: "Uložit roli",
+        bodyHtml:
+          '<label class="muted">Username člena skupiny</label><input name="targetUsername" placeholder="např. Pepa123" />' +
+          '<label class="muted">Role</label><select name="role"><option value="member">member</option><option value="admin">admin</option></select>'
+      });
+      if (!values) return;
+      const targetUsername = (values.targetUsername || "").trim();
+      const role = (values.role || "").trim();
+      if (!targetUsername || !role) {
+        notify("Vyplň username i roli.", "error");
+        return;
+      }
+      try {
+        await api("/api/groups/role", {
+          username: state.username,
+          token: state.token,
+          chatId: chat.id,
+          targetUsername,
+          role
+        });
+        await syncNow();
+        notify("Role aktualizována.");
+      } catch (err) {
+        notify(err.message, "error");
+      }
+    });
+
     document.getElementById("deleteGroupBtn").addEventListener("click", async () => {
       const chat = currentChat();
       if (!chat || chat.type !== "group") return;
@@ -2482,9 +2524,7 @@ function renderHtml() {
     document.getElementById("callBtn").addEventListener("click", startCall);
 
     window.addEventListener("beforeunload", () => {
-      if (state.call && state.call.stream) {
-        try { state.call.stream.getTracks().forEach((t) => t.stop()); } catch {}
-      }
+      if (state.call) endCallLocal();
     });
 
     if (state.username && state.token) {
