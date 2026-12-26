@@ -12,6 +12,24 @@ export default {
           headers: { "content-type": "text/html; charset=utf-8" },
         });
       }
+      if (url.pathname === "/manifest.webmanifest" && request.method === "GET") {
+        return new Response(renderManifest(), {
+          headers: { "content-type": "application/manifest+json; charset=utf-8" },
+        });
+      }
+      if (url.pathname === "/sw.js" && request.method === "GET") {
+        return new Response(renderServiceWorker(), {
+          headers: {
+            "content-type": "application/javascript; charset=utf-8",
+            "cache-control": "no-cache",
+          },
+        });
+      }
+      if (url.pathname === "/icon.svg" && request.method === "GET") {
+        return new Response(renderAppIconSvg(), {
+          headers: { "content-type": "image/svg+xml; charset=utf-8" },
+        });
+      }
 
       if (url.pathname === "/api/register" && request.method === "POST") {
         return withCors(await handleRegister(request, env));
@@ -1163,6 +1181,13 @@ function renderHtml() {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#111b21" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="TheChattingPlatform" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon.svg" />
   <title>TheChattingPlatform</title>
   <style>
     :root {
@@ -2523,6 +2548,12 @@ function renderHtml() {
 
     document.getElementById("callBtn").addEventListener("click", startCall);
 
+    if ("serviceWorker" in navigator) {
+      window.addEventListener("load", () => {
+        navigator.serviceWorker.register("/sw.js").catch(() => {});
+      });
+    }
+
     window.addEventListener("beforeunload", () => {
       if (state.call) endCallLocal();
     });
@@ -2536,4 +2567,113 @@ function renderHtml() {
   </script>
 </body>
 </html>`;
+}
+
+function renderManifest() {
+  return JSON.stringify({
+    name: "TheChattingPlatform",
+    short_name: "TheChat",
+    start_url: "/",
+    scope: "/",
+    display: "standalone",
+    orientation: "portrait-primary",
+    background_color: "#0f141b",
+    theme_color: "#111b21",
+    description: "Soukromý chat a skupinová komunikace s hovory.",
+    icons: [
+      {
+        src: "/icon.svg",
+        sizes: "any",
+        type: "image/svg+xml",
+        purpose: "any",
+      },
+    ],
+  });
+}
+
+function renderServiceWorker() {
+  return `const CACHE_NAME = "thechattingplatform-v1";
+const PRECACHE_URLS = ["/", "/manifest.webmanifest", "/icon.svg"];
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches
+      .open(CACHE_NAME)
+      .then((cache) => cache.addAll(PRECACHE_URLS))
+      .then(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(
+        keys
+          .filter((key) => key !== CACHE_NAME)
+          .map((key) => caches.delete(key))
+      )
+    ).then(() => self.clients.claim())
+  );
+});
+
+function canCache(pathname, contentType) {
+  if (pathname.startsWith("/api/")) return false;
+  if (pathname === "/") return true;
+  if (pathname === "/manifest.webmanifest") return true;
+  if (pathname === "/icon.svg") return true;
+  return contentType.includes("javascript") || contentType.includes("css") || contentType.includes("image/");
+}
+
+self.addEventListener("fetch", (event) => {
+  const request = event.request;
+  const url = new URL(request.url);
+  if (request.method !== "GET") return;
+  if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith("/api/")) return;
+
+  event.respondWith(
+    (async () => {
+      const cache = await caches.open(CACHE_NAME);
+      const cached = await cache.match(request);
+
+      const networkPromise = fetch(request)
+        .then((response) => {
+          if (response && response.ok && canCache(url.pathname, response.headers.get("content-type") || "")) {
+            cache.put(request, response.clone());
+          }
+          return response;
+        })
+        .catch(() => null);
+
+      if (cached) {
+        return cached;
+      }
+
+      const network = await networkPromise;
+      if (network) {
+        return network;
+      }
+
+      return new Response("Offline", {
+        status: 503,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    })()
+  );
+});
+`;
+}
+
+function renderAppIconSvg() {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="g" x1="0" x2="1" y1="0" y2="1">
+      <stop offset="0%" stop-color="#128c7e"/>
+      <stop offset="100%" stop-color="#0f6f63"/>
+    </linearGradient>
+  </defs>
+  <rect x="36" y="36" width="440" height="440" rx="120" fill="url(#g)"/>
+  <path d="M167 164h178c18 0 33 15 33 33v84c0 18-15 33-33 33h-87l-63 54c-8 7-20 1-20-10v-44h-8c-18 0-33-15-33-33v-84c0-18 15-33 33-33z" fill="#ffffff"/>
+  <path d="M228 230h56a12 12 0 1 1 0 24h-56a12 12 0 1 1 0-24zm0 48h104a12 12 0 1 1 0 24H228a12 12 0 1 1 0-24z" fill="#128c7e"/>
+</svg>`;
 }

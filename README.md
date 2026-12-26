@@ -10,6 +10,7 @@ Soukromá chatovací platforma ve stylu messengeru běžící na **jednom Cloudf
 - Profilová fotka (URL) na uživateli
 - Mazání účtu přes potvrzovací e-mailový kód
 - Jitsi Meet embed volání se signalizací přes polling endpointy
+- PWA podpora (installovatelná appka, manifest, service worker, offline app shell)
 - Frontend v jednom HTML (tmavý WhatsApp-like UI)
 - Polling synchronizace (2.5s)
 - Ověření účtu přes EmailJS REST API
