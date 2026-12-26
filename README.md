@@ -2,6 +2,41 @@
 
 Soukromá chatovací platforma ve stylu messengeru běžící na **jednom Cloudflare Workeru** (API + frontend v jednom) a **Cloudflare D1**.
 
+## Stav projektu
+
+### ✅ Aktuálně funguje
+
+- Registrace, e-mailové ověření, přihlášení
+- Přátelé přes unikátní `user_code` (8 znaků)
+- Soukromé 1:1 chaty a skupinové chaty
+- Ukládání a načítání historie zpráv (polling sync)
+- Role ve skupině (owner/admin/member), pozvánky, mazání skupin
+- PWA instalace (manifest + service worker + app shell cache)
+
+### ⚠️ Experimentální / omezené
+
+- Hovory jsou přes **Jitsi embed** se signalizací přes polling endpointy.
+- Stabilita hovoru závisí na externí službě Jitsi a síti klienta.
+- Účastníci hovoru v UI jsou odvození ze signalizačních eventů, takže okrajově nemusí být stav okamžitě přesný při náhlém odpojení.
+
+### 🧭 Plán (není hotovo)
+
+- Indikátory doručení a přečtení
+- Vyhledávání ve zprávách
+- Blokování a nahlašování uživatelů
+- Lepší mobilní UX a přístupnost (a11y)
+- Rozšíření testů a CI
+
+### ⏸️ Nevyvíjí se
+
+- Vlastní full WebRTC infrastruktura (SFU/STUN/TURN stack) není cílem tohoto repa.
+
+## Bezpečnostní realita
+
+- **End-to-end šifrování není implementované.**
+- Přenos k aplikaci běží přes HTTPS/TLS, data jsou ale dostupná serverové části Workeru a v D1.
+- Hesla používají `SHA-256 + sůl` (Web Crypto API); pro produkční hardening je vhodné přejít na memory-hard KDF (Argon2/scrypt).
+
 ## Co obsahuje
 
 - Přátelé přes unikátní `user_code` (8 znaků)
@@ -40,6 +75,12 @@ Soukromá chatovací platforma ve stylu messengeru běžící na **jednom Cloudf
    ```bash
    npx wrangler deploy
    ```
+
+## Priorita stabilizace (doporučeno)
+
+1. Spolehlivost chatu (doručení, historie, reconnect, chybové stavy)
+2. Testy + CI pro auth, zprávy, oprávnění a call flow
+3. Teprve potom další UX features
 
 ## Důležité poznámky
 
