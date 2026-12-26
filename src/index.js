@@ -1,3 +1,5 @@
+let migrationsPromise = null;
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -7,6 +9,8 @@ export default {
     }
 
     try {
+      await ensureMigrations(env);
+
       if (url.pathname === "/" && request.method === "GET") {
         return new Response(renderHtml(), {
           headers: { "content-type": "text/html; charset=utf-8" },
@@ -121,6 +125,30 @@ async function readJson(request) {
 
 function nowMs() {
   return Date.now();
+}
+
+async function ensureMigrations(env) {
+  if (!migrationsPromise) {
+    migrationsPromise = (async () => {
+      try {
+        await env.DB.prepare("ALTER TABLE messages ADD COLUMN client_msg_id TEXT").run();
+      } catch (error) {
+        const msg = String(error instanceof Error ? error.message : error || "");
+        if (!msg.toLowerCase().includes("duplicate column name")) {
+          throw error;
+        }
+      }
+      await env.DB.prepare(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_dedupe ON messages(chat_id, username, client_msg_id) WHERE client_msg_id IS NOT NULL"
+      ).run();
+    })();
+  }
+  await migrationsPromise;
+}
+
+function isUniqueConstraintError(error) {
+  const msg = String(error instanceof Error ? error.message : error || "");
+  return msg.toLowerCase().includes("unique constraint failed");
 }
 
 function tokenSecret(env) {
@@ -321,7 +349,41 @@ async function handleSync(request, env) {
       .all(),
     env.DB.prepare(
       `
-      SELECT c.id, c.type, c.name, c.created_by, c.created_at, cm.role AS my_role
+      SELECT
+        c.id,
+        c.type,
+        c.name,
+        c.created_by,
+        c.created_at,
+        cm.role AS my_role,
+        (
+          SELECT m.id
+          FROM messages m
+          WHERE m.chat_id = c.id
+          ORDER BY m.id DESC
+          LIMIT 1
+        ) AS last_message_id,
+        (
+          SELECT m.username
+          FROM messages m
+          WHERE m.chat_id = c.id
+          ORDER BY m.id DESC
+          LIMIT 1
+        ) AS last_message_user,
+        (
+          SELECT m.content
+          FROM messages m
+          WHERE m.chat_id = c.id
+          ORDER BY m.id DESC
+          LIMIT 1
+        ) AS last_message_content,
+        (
+          SELECT m.created_at
+          FROM messages m
+          WHERE m.chat_id = c.id
+          ORDER BY m.id DESC
+          LIMIT 1
+        ) AS last_message_at
       FROM chats c
       JOIN chat_members cm ON cm.chat_id = c.id
       WHERE cm.username = ?
@@ -377,6 +439,14 @@ async function handleSync(request, env) {
             }
           : null,
         isOwner: false,
+        lastMessage: raw.last_message_id
+          ? {
+              id: Number(raw.last_message_id),
+              username: raw.last_message_user,
+              content: raw.last_message_content || "",
+              createdAt: Number(raw.last_message_at || 0),
+            }
+          : null,
       });
     } else {
       chats.push({
@@ -386,6 +456,14 @@ async function handleSync(request, env) {
         createdBy: raw.created_by,
         isOwner: raw.created_by === user.username,
         myRole: raw.my_role || "member",
+        lastMessage: raw.last_message_id
+          ? {
+              id: Number(raw.last_message_id),
+              username: raw.last_message_user,
+              content: raw.last_message_content || "",
+              createdAt: Number(raw.last_message_at || 0),
+            }
+          : null,
       });
     }
   }
@@ -401,7 +479,7 @@ async function handleSync(request, env) {
     if (member) {
       const [msgRs, chatRs, membersRs] = await Promise.all([
         env.DB.prepare(
-          "SELECT id, chat_id, username, content, created_at FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT 50"
+        "SELECT id, chat_id, username, content, created_at, client_msg_id FROM messages WHERE chat_id = ? ORDER BY id DESC LIMIT 50"
         )
           .bind(activeChatId)
           .all(),
@@ -799,11 +877,16 @@ async function handleSendMessage(request, env) {
 
   const chatId = Number(body.chatId);
   const content = typeof body.content === "string" ? body.content.trim() : "";
+  const clientMessageIdRaw = typeof body.clientMessageId === "string" ? body.clientMessageId.trim() : "";
+  const clientMessageId = clientMessageIdRaw ? clientMessageIdRaw.slice(0, 80) : null;
   if (!Number.isInteger(chatId) || chatId <= 0 || !content) {
     return json({ error: "Chybí chatId nebo obsah zprávy." }, 400);
   }
   if (content.length > 2000) {
     return json({ error: "Zpráva je příliš dlouhá (max 2000 znaků)." }, 400);
+  }
+  if (clientMessageId && !/^[a-zA-Z0-9._:-]{8,80}$/.test(clientMessageId)) {
+    return json({ error: "Neplatné clientMessageId." }, 400);
   }
 
   const member = await env.DB.prepare(
@@ -815,12 +898,48 @@ async function handleSendMessage(request, env) {
     return json({ error: "Nemáš přístup do chatu." }, 403);
   }
 
-  await env.DB.prepare(
-    "INSERT INTO messages (chat_id, username, content, created_at) VALUES (?, ?, ?, ?)"
-  )
-    .bind(chatId, user.username, content, nowMs())
-    .run();
-  return json({ ok: true });
+  const createdAt = nowMs();
+  try {
+    const result = await env.DB.prepare(
+      "INSERT INTO messages (chat_id, username, content, created_at, client_msg_id) VALUES (?, ?, ?, ?, ?)"
+    )
+      .bind(chatId, user.username, content, createdAt, clientMessageId)
+      .run();
+    return json({
+      ok: true,
+      duplicate: false,
+      message: {
+        id: Number(result.meta.last_row_id),
+        chat_id: chatId,
+        username: user.username,
+        content,
+        created_at: createdAt,
+        client_msg_id: clientMessageId,
+      },
+    });
+  } catch (error) {
+    if (!(clientMessageId && isUniqueConstraintError(error))) {
+      throw error;
+    }
+    const existing = await env.DB.prepare(
+      `
+      SELECT id, chat_id, username, content, created_at, client_msg_id
+      FROM messages
+      WHERE chat_id = ? AND username = ? AND client_msg_id = ?
+      LIMIT 1
+      `
+    )
+      .bind(chatId, user.username, clientMessageId)
+      .first();
+    if (!existing) {
+      throw error;
+    }
+    return json({
+      ok: true,
+      duplicate: true,
+      message: existing,
+    });
+  }
 }
 
 async function handleUpdateProfile(request, env) {
@@ -1352,6 +1471,34 @@ function renderHtml() {
       gap: 8px;
       background: linear-gradient(180deg, #1d2b32 0%, #18252b 100%);
     }
+    .sync-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      border: 1px solid #2e424b;
+      background: #203039;
+      color: #c8d6dd;
+      margin-top: 4px;
+      white-space: nowrap;
+    }
+    .sync-pill.online {
+      border-color: #235b45;
+      background: #1d4335;
+      color: #b7f5d3;
+    }
+    .sync-pill.syncing {
+      border-color: #3a5663;
+      background: #233740;
+      color: #d3e2ea;
+    }
+    .sync-pill.offline {
+      border-color: #6a2a3a;
+      background: #44222a;
+      color: #ffd2dc;
+    }
     .messages {
       overflow: auto;
       padding: 14px;
@@ -1558,6 +1705,7 @@ function renderHtml() {
         <div>
           <div id="chatTitle">Vyber chat</div>
           <div id="chatSubtitle" class="muted"></div>
+          <div id="syncPill" class="sync-pill syncing">Připojování…</div>
         </div>
         <div style="display:flex; gap:8px;">
           <button id="inviteBtn" class="small-btn hidden">Pozvat</button>
@@ -1610,6 +1758,7 @@ function renderHtml() {
     const messagesEl = document.getElementById("messages");
     const chatListEl = document.getElementById("chatList");
     const requestsListEl = document.getElementById("requestsList");
+    const syncPill = document.getElementById("syncPill");
     const callWindow = document.getElementById("callWindow");
     const callWindowTitle = document.getElementById("callWindowTitle");
     const callWindowStatus = document.getElementById("callWindowStatus");
@@ -1626,6 +1775,7 @@ function renderHtml() {
     const modalCancelBtn = document.getElementById("modalCancelBtn");
     const modalSubmitBtn = document.getElementById("modalSubmitBtn");
     const toastWrap = document.getElementById("toastWrap");
+    const QUEUE_KEY_PREFIX = "chat_pending_messages_v1:";
 
     const state = {
       username: localStorage.getItem("chat_username") || "",
@@ -1641,7 +1791,15 @@ function renderHtml() {
       pollTimer: null,
       call: null,
       pendingInvite: null,
-      lastSyncErrorAt: 0
+      lastSyncErrorAt: 0,
+      syncInFlight: false,
+      syncQueued: false,
+      isOnline: false,
+      failedSyncCount: 0,
+      pendingQueue: [],
+      chatSnapshots: new Map(),
+      pendingIncomingSet: new Set(),
+      inAppNotifsReady: false
     };
 
     let activeModalResolver = null;
@@ -1687,6 +1845,171 @@ function renderHtml() {
       el.textContent = message;
       toastWrap.appendChild(el);
       setTimeout(() => el.remove(), 3500);
+    }
+
+    function updateSyncPill() {
+      if (!syncPill) return;
+      syncPill.className = "sync-pill";
+      if (state.syncInFlight) {
+        syncPill.classList.add("syncing");
+        syncPill.textContent = "Synchronizuji…";
+        return;
+      }
+      if (state.isOnline) {
+        syncPill.classList.add("online");
+        const queued = state.pendingQueue.length;
+        syncPill.textContent = queued > 0 ? ("Online • čeká " + queued + " zpráv") : "Online";
+        return;
+      }
+      syncPill.classList.add("offline");
+      syncPill.textContent = "Offline • čekám na spojení";
+    }
+
+    function queueStorageKey() {
+      return QUEUE_KEY_PREFIX + (state.username || "anonymous");
+    }
+
+    function persistPendingQueue() {
+      try {
+        localStorage.setItem(queueStorageKey(), JSON.stringify(state.pendingQueue));
+      } catch {}
+      updateSyncPill();
+    }
+
+    function loadPendingQueue() {
+      try {
+        const raw = localStorage.getItem(queueStorageKey());
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return;
+        state.pendingQueue = parsed.filter((item) =>
+          item &&
+          typeof item.id === "string" &&
+          Number.isInteger(Number(item.chatId)) &&
+          typeof item.content === "string"
+        );
+      } catch {
+        state.pendingQueue = [];
+      }
+      updateSyncPill();
+    }
+
+    function requestBrowserNotifications() {
+      if (state.inAppNotifsReady) return;
+      state.inAppNotifsReady = true;
+      if (!("Notification" in window)) return;
+      if (Notification.permission === "default") {
+        Notification.requestPermission().catch(() => {});
+      }
+    }
+
+    function notifyEvent(title, body) {
+      notify(title + (body ? " — " + body : ""));
+      if (!document.hidden) return;
+      if (!("Notification" in window)) return;
+      if (Notification.permission !== "granted") return;
+      try {
+        new Notification(title, { body });
+      } catch {}
+    }
+
+    function makeClientMessageId() {
+      if (window.crypto && crypto.randomUUID) {
+        return "m-" + crypto.randomUUID();
+      }
+      return "m-" + Date.now() + "-" + Math.random().toString(36).slice(2, 12);
+    }
+
+    function queueMessageForSend(chatId, content) {
+      const item = {
+        id: makeClientMessageId(),
+        chatId,
+        content,
+        createdAt: Date.now(),
+      };
+      state.pendingQueue.push(item);
+      persistPendingQueue();
+      return item;
+    }
+
+    function dropQueuedMessage(id) {
+      state.pendingQueue = state.pendingQueue.filter((m) => m.id !== id);
+      persistPendingQueue();
+    }
+
+    function shouldRetryQueueError(error) {
+      if (!error) return true;
+      if (error.status === 401) return false;
+      if (error.status === 400 || error.status === 403 || error.status === 404) return false;
+      return true;
+    }
+
+    async function flushPendingQueue() {
+      if (!state.username || !state.token) return;
+      if (state.pendingQueue.length === 0) return;
+
+      const queueSnapshot = [...state.pendingQueue];
+      for (const item of queueSnapshot) {
+        try {
+          await api("/api/messages", {
+            username: state.username,
+            token: state.token,
+            chatId: item.chatId,
+            content: item.content,
+            clientMessageId: item.id,
+          });
+          dropQueuedMessage(item.id);
+        } catch (error) {
+          if (error && error.status === 401) {
+            logout();
+            return;
+          }
+          if (!shouldRetryQueueError(error)) {
+            dropQueuedMessage(item.id);
+            notify("Zprávu se nepodařilo odeslat: " + (error.message || "neznámá chyba"), "error");
+          }
+        }
+      }
+    }
+
+    function applySyncNotifications() {
+      const incomingNow = new Set((state.pendingIncoming || []).map((r) => r.username));
+      if (state.pendingIncomingSet.size > 0) {
+        for (const username of incomingNow) {
+          if (!state.pendingIncomingSet.has(username)) {
+            notifyEvent("Nová žádost o přátelství", username);
+          }
+        }
+      }
+      state.pendingIncomingSet = incomingNow;
+
+      const nextSnapshots = new Map();
+      for (const chat of state.chats) {
+        const lastMessageId = chat.lastMessage && Number(chat.lastMessage.id || 0);
+        nextSnapshots.set(chat.id, {
+          type: chat.type,
+          title: chat.title,
+          lastMessageId: lastMessageId || 0,
+          lastMessageUser: chat.lastMessage ? chat.lastMessage.username : "",
+          lastMessageContent: chat.lastMessage ? chat.lastMessage.content : "",
+        });
+      }
+
+      if (state.chatSnapshots.size > 0) {
+        for (const chat of state.chats) {
+          const prev = state.chatSnapshots.get(chat.id);
+          const next = nextSnapshots.get(chat.id);
+          if (!prev && chat.type === "group" && chat.createdBy !== state.username) {
+            notifyEvent("Byl(a) jsi přidán(a) do skupiny", chat.title);
+          }
+          if (!prev || !next) continue;
+          if (next.lastMessageId > prev.lastMessageId && next.lastMessageUser && next.lastMessageUser !== state.username) {
+            notifyEvent("Nová zpráva", chat.title + " • " + next.lastMessageUser);
+          }
+        }
+      }
+
+      state.chatSnapshots = nextSnapshots;
     }
 
     function showModal({ title, bodyHtml, submitText = "Potvrdit", cancelText = "Zrušit", danger = false, hideCancel = false }) {
@@ -1758,7 +2081,9 @@ function renderHtml() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || "API chyba");
+        const error = new Error(data.error || "API chyba");
+        error.status = res.status;
+        throw error;
       }
       return data;
     }
@@ -1860,6 +2185,12 @@ function renderHtml() {
     }
 
     async function syncNow() {
+      if (state.syncInFlight) {
+        state.syncQueued = true;
+        return;
+      }
+      state.syncInFlight = true;
+      updateSyncPill();
       try {
         ensureLoggedIn();
         const data = await api("/api/sync", {
@@ -1876,32 +2207,45 @@ function renderHtml() {
         state.pendingOutgoing = data.pendingOutgoing || [];
         state.messages = data.messages || [];
         state.lastSignalId = data.lastSignalId || state.lastSignalId;
+        state.isOnline = true;
+        state.failedSyncCount = 0;
 
         if (!state.activeChatId && state.chats.length > 0) {
           state.activeChatId = state.chats[0].id;
-          return await syncNow();
+          state.syncQueued = true;
         }
         if (state.activeChatId && !state.chats.find((c) => c.id === state.activeChatId)) {
           state.activeChatId = state.chats[0] ? state.chats[0].id : null;
           state.messages = [];
         }
 
+        applySyncNotifications();
         renderProfile();
         renderRequests();
         renderChats(data.activeChat);
         renderMessages();
+        await flushPendingQueue();
         await handleSignals(data.signals || []);
         renderCallWindow();
       } catch (err) {
-        const msg = String(err.message || "");
-        if (msg.toLowerCase().includes("token")) {
+        state.failedSyncCount += 1;
+        if (err && err.status === 401) {
           logout();
           return;
         }
+        state.isOnline = false;
+        const msg = String(err.message || "");
         const now = Date.now();
         if (now - state.lastSyncErrorAt > 6000) {
           state.lastSyncErrorAt = now;
           notify("Sync chyba: " + msg, "error");
+        }
+      } finally {
+        state.syncInFlight = false;
+        updateSyncPill();
+        if (state.syncQueued) {
+          state.syncQueued = false;
+          syncNow();
         }
       }
     }
@@ -2012,16 +2356,35 @@ function renderHtml() {
       const shouldStickToBottom =
         messagesEl.scrollTop + messagesEl.clientHeight >= messagesEl.scrollHeight - 80;
       messagesEl.innerHTML = "";
-      state.messages.forEach((m) => {
+      const serverMessages = [...state.messages];
+      const queuedMessages = state.activeChatId
+        ? state.pendingQueue
+            .filter((m) => Number(m.chatId) === Number(state.activeChatId))
+            .map((m) => ({
+              id: m.id,
+              chat_id: m.chatId,
+              username: state.username,
+              content: m.content,
+              created_at: m.createdAt,
+              pending: true,
+            }))
+        : [];
+      const allMessages = [...serverMessages, ...queuedMessages].sort(
+        (a, b) => Number(a.created_at || 0) - Number(b.created_at || 0)
+      );
+
+      allMessages.forEach((m) => {
         const mine = m.username === state.username;
         const el = document.createElement("div");
         el.className = "msg " + (mine ? "mine" : "other");
         const dt = new Date(Number(m.created_at || 0));
+        const pendingLabel = m.pending ? " • odesílá se…" : "";
         el.innerHTML =
           "<div class='msg-meta'>" +
           escapeHtml(m.username) +
           " • " +
           escapeHtml(dt.toLocaleString("cs-CZ")) +
+          pendingLabel +
           "</div>" +
           "<div>" +
           escapeHtml(m.content) +
@@ -2038,6 +2401,7 @@ function renderHtml() {
       endCallLocal();
       localStorage.removeItem("chat_username");
       localStorage.removeItem("chat_token");
+      localStorage.removeItem(queueStorageKey());
       location.reload();
     }
 
@@ -2320,6 +2684,11 @@ function renderHtml() {
         state.token = data.token;
         localStorage.setItem("chat_username", state.username);
         localStorage.setItem("chat_token", state.token);
+        state.pendingQueue = [];
+        state.chatSnapshots = new Map();
+        state.pendingIncomingSet = new Set();
+        loadPendingQueue();
+        requestBrowserNotifications();
         authView.classList.add("hidden");
         chatView.classList.remove("hidden");
         await syncNow();
@@ -2533,14 +2902,15 @@ function renderHtml() {
       const content = input.value.trim();
       if (!content) return;
       try {
-        await api("/api/messages", {
-          username: state.username,
-          token: state.token,
-          chatId: chat.id,
-          content
-        });
+        const queuedItem = queueMessageForSend(chat.id, content);
         input.value = "";
-        await syncNow();
+        renderMessages();
+        await flushPendingQueue();
+        if (state.pendingQueue.some((m) => m.id === queuedItem.id)) {
+          notify("Zpráva čeká na spojení a odešle se automaticky.");
+        } else {
+          await syncNow();
+        }
       } catch (err) {
         notify(err.message, "error");
       }
@@ -2558,7 +2928,11 @@ function renderHtml() {
       if (state.call) endCallLocal();
     });
 
+    loadPendingQueue();
+    updateSyncPill();
+
     if (state.username && state.token) {
+      requestBrowserNotifications();
       authView.classList.add("hidden");
       chatView.classList.remove("hidden");
       syncNow();

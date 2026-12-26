@@ -10,6 +10,7 @@ Soukromá chatovací platforma ve stylu messengeru běžící na **jednom Cloudf
 - Přátelé přes unikátní `user_code` (8 znaků)
 - Soukromé 1:1 chaty a skupinové chaty
 - Ukládání a načítání historie zpráv (polling sync)
+- Spolehlivější odesílání zpráv i při výpadku (fronta + automatické opakování po reconnectu)
 - Role ve skupině (owner/admin/member), pozvánky, mazání skupin
 - PWA instalace (manifest + service worker + app shell cache)
 
@@ -48,6 +49,7 @@ Soukromá chatovací platforma ve stylu messengeru běžící na **jednom Cloudf
 - PWA podpora (installovatelná appka, manifest, service worker, offline app shell)
 - Frontend v jednom HTML (tmavý WhatsApp-like UI)
 - Polling synchronizace (2.5s)
+- In-app oznámení (nová zpráva, nová žádost, přidání do skupiny) + browser notifikace při povolení
 - Ověření účtu přes EmailJS REST API
 - Hashování hesel: `SHA-256` + náhodná sůl (Web Crypto API)
 
@@ -86,3 +88,4 @@ Soukromá chatovací platforma ve stylu messengeru běžící na **jednom Cloudf
 
 - Tato verze **nepoužívá veřejnou výchozí místnost**.
 - Schéma je nové; pokud máš starou databázi z předchozí verze, založ novou D1 DB a nahraj nové `schema.sql`.
+- Worker při startu provádí bezpečnou mini-migraci pro idempotentní zprávy (`messages.client_msg_id` + unikátní index), takže není nutný ruční ALTER pro běžný upgrade.

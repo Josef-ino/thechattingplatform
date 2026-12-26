@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS messages (
   chat_id INTEGER NOT NULL,
   username TEXT NOT NULL,
   content TEXT NOT NULL,
+  client_msg_id TEXT,
   created_at INTEGER NOT NULL,
   FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE,
   FOREIGN KEY (username) REFERENCES users(username) ON DELETE CASCADE
@@ -74,4 +75,7 @@ CREATE INDEX IF NOT EXISTS idx_friendships_a ON friendships(user_a);
 CREATE INDEX IF NOT EXISTS idx_friendships_b ON friendships(user_b);
 CREATE INDEX IF NOT EXISTS idx_chat_members_user ON chat_members(username);
 CREATE INDEX IF NOT EXISTS idx_messages_chat ON messages(chat_id, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_dedupe
+  ON messages(chat_id, username, client_msg_id)
+  WHERE client_msg_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_call_signals_target ON call_signals(to_user, consumed, id);
